@@ -1,0 +1,11 @@
+PySide6-Essentials==6.12.1
+pywinauto==0.6.9; sys_platform == "win32"
+pywin32==312; sys_platform == "win32"
+comtypes==1.5.0; sys_platform == "win32"
+Pillow==13.0.0
+winrt-Windows.Media.Ocr==3.2.1; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging==3.2.1; sys_platform == "win32"
+winrt-Windows.Storage.Streams==3.2.1; sys_platform == "win32"
+winrt-Windows.Globalization==3.2.1; sys_platform == "win32"
+winrt-Windows.Foundation==3.2.1; sys_platform == "win32"
+winrt-Windows.Foundation.Collections==3.2.1; sys_platform == "win32"

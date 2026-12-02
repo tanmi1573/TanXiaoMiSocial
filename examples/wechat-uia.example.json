@@ -1,0 +1,34 @@
+{
+  "version": "4.2.1.11",
+  "account_id": "replace_with_your_account_id",
+  "account": {
+    "window": {"name": "填写可读账号的微信窗口标题"},
+    "identity": {"auto_id": "填写实际微信号控件 ID", "control_type": "Text"},
+    "prefix": "微信号："
+  },
+  "chat": {
+    "window": {"name": "填写聊天窗口标题"},
+    "session_id": {"auto_id": "填写会话 ID 控件"},
+    "session_name": {"auto_id": "填写会话名控件"},
+    "card": {"class_name": "填写消息项类名"},
+    "message_id": {"auto_id": "填写消息 ID 控件"},
+    "author": {"auto_id": "填写发送者控件"},
+    "author_id": {"auto_id": "填写可选的发送者微信号控件"},
+    "time": {"auto_id": "填写消息时间控件"},
+    "body": {"auto_id": "填写消息正文控件"},
+    "kind": {"auto_id": "填写可选的消息类型控件"},
+    "time_format": "%Y-%m-%d %H:%M:%S"
+  },
+  "moments": {
+    "window": {"name": "填写朋友圈窗口标题"},
+    "card": {"class_name": "填写朋友圈卡片类名"},
+    "author_id": {"auto_id": "填写作者微信号控件"},
+    "author": {"auto_id": "填写作者名控件"},
+    "time": {"auto_id": "填写发布时间控件"},
+    "body": {"auto_id": "填写正文控件"},
+    "menu": {"auto_id": "填写可选的卡片操作按钮控件", "control_type": "Button"},
+    "like": {"name": "赞", "control_type": "MenuItem"},
+    "unlike": {"name": "取消赞", "control_type": "MenuItem"},
+    "time_format": "%Y-%m-%d %H:%M:%S"
+  }
+}

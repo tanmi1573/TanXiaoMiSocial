@@ -1,0 +1,31 @@
+{
+  "application": "Moect",
+  "version": "1.3.3",
+  "category": "moments",
+  "name": "朋友圈归档样例",
+  "owner": {"name": "样例账号", "uid": "sample_account"},
+  "partial_local_cache": true,
+  "items": [
+    {
+      "id": "18446744073709551600",
+      "author": "sample_lin",
+      "author_name": "小林",
+      "time_str": "2026-11-30 10:00:00",
+      "text": "周末的徒步路线分享。",
+      "title": "徒步路线",
+      "url": "https://example.com/hike",
+      "resources": [],
+      "likes": [{"uid": "sample_zhou", "name": "小周"}],
+      "comments": []
+    },
+    {
+      "id": "18446744073709551601",
+      "author": "sample_zhou",
+      "author_name": "小周",
+      "time_str": "2026-11-30 11:30:00",
+      "text": "",
+      "resources": [],
+      "media_status": ["missing"]
+    }
+  ]
+}

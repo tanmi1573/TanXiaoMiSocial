@@ -1,0 +1,62 @@
+{
+  "metadata": {
+    "application": "Moect",
+    "version": "1.3.3",
+    "session": "sample_team@chatroom",
+    "name": "项目沟通样例",
+    "demo": true,
+    "time_zone": "UTC+08:00"
+  },
+  "messages": [
+    {
+      "session": "sample_team@chatroom",
+      "sender": "小林",
+      "sender_wxid": "sample_lin",
+      "time_str": "2026-11-30 09:00:00",
+      "kind": "text",
+      "server_id": "7500000000000000071",
+      "text": "决定周三用版本 A 做演示。"
+    },
+    {
+      "session": "sample_team@chatroom",
+      "sender": "小周",
+      "sender_wxid": "sample_zhou",
+      "time_str": "2026-11-30 09:00:00",
+      "kind": "text",
+      "shard": 0,
+      "local_id": 5,
+      "server_id": "0",
+      "text": "收到了。"
+    },
+    {
+      "session": "sample_team@chatroom",
+      "sender": "小周",
+      "sender_wxid": "sample_zhou",
+      "time_str": "2026-11-30 09:00:00",
+      "kind": "text",
+      "shard": 1,
+      "local_id": 5,
+      "server_id": "0",
+      "text": "收到了。"
+    },
+    {
+      "session": "sample_team@chatroom",
+      "sender": "小林",
+      "sender_wxid": "sample_lin",
+      "time_str": "2026-11-30 09:02:00",
+      "kind": "text",
+      "server_id": "7500000000000000074",
+      "text": "小周负责整理演示材料，截止周二下午 5 点。"
+    },
+    {
+      "session": "sample_team@chatroom",
+      "sender": "小林",
+      "sender_wxid": "sample_lin",
+      "time_str": "2026-11-30 09:03:00",
+      "kind": "text",
+      "server_id": "7500000000000000075",
+      "text": "这只是转述：需要发送朋友验证。"
+    }
+  ],
+  "count": 5
+}
