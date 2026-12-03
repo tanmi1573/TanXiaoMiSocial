@@ -279,7 +279,9 @@ class ArchivePage(QWidget):
             return
         if isinstance(model, ApiSummary):
             scope = "、".join(filters.scopes) or "全部作者或会话"
-            detail = (f"将当前筛选范围内的记录发送到 {model.url} 生成摘要。\n"
+            detail = (f"使用 {model.provider} 的 {model.model} 生成摘要。\n"
+                      f"接口　{model.url}\n"
+                      "发送内容包括记录编号、正文、作者、时间和会话或动态标题。\n\n"
                       f"账号　{filters.account or '全部'}\n范围　{scope}\n"
                       f"日期　{filters.start or '不限'} ～ {filters.end or '不限'}\n"
                       f"关键词　{filters.keyword or '不限'}　类型　{filters.kind or '不限'}")
@@ -326,7 +328,7 @@ class ArchivePage(QWidget):
             self.app.get(lambda: write_output(path, report_markdown(self.report) if path.suffix.lower() == ".md" else self.report))
 
     def history(self):
-        reports = self.app.archive.summaries(self.dataset)
+        reports = self.app.archive.summaries(self.dataset, self.app.account)
         if not reports:
             self.app.message("尚无历史报告")
             return

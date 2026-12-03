@@ -227,6 +227,46 @@ class SameAuthorTimeline(MovingTimeline):
 
 
 class VisualTest(TestCase):
+    def test_create_and_open_empty_visual_account(self):
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication, QPushButton
+        from services.visual_moments import archive_card
+        from ui.window import Window
+
+        application = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = Archive(root / "test.sqlite3")
+            frame = fixture()[0]
+            card = scan(frame, FixtureOCR())[0]
+            archive_card(archive, "旧账号", frame, card, "archived")
+            settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
+            settings.setValue("visual_account", "旧版输入框名称")
+            settings.sync()
+            window = Window(archive, settings_dir=root, tray_enabled=False)
+            page = window.visual_moments
+            self.assertEqual(page.archive_account(), "旧版输入框名称")
+            create = next(b for b in page.findChildren(QPushButton) if b.text() == "新增账号")
+            with patch("ui.vision.QInputDialog.getText", return_value=(" 工作号 ", True)):
+                create.click()
+                create.click()
+            self.assertEqual(page.archive_account(), "工作号")
+            self.assertEqual(archive.accounts().count("工作号"), 1)
+            page.open_archive()
+            self.assertEqual(window.account, "工作号")
+            self.assertEqual(window.moments.table.rowCount(), 0)
+            window.settings.sync()
+            reopened = Window(Archive(archive.path), settings_dir=root, tray_enabled=False)
+            self.assertEqual(reopened.visual_moments.archive_account(), "工作号")
+            archive_card(archive, reopened.visual_moments.archive_account(), frame, card, "archived")
+            reopened.visual_moments.open_archive()
+            self.assertEqual(reopened.moments.table.rowCount(), 1)
+            reopened.visual_moments.account.setCurrentIndex(0)
+            reopened.account_control.setCurrentIndex(reopened.account_control.findData("旧账号"))
+            self.assertEqual(reopened.visual_moments.archive_account(), "旧账号")
+            reopened.account_control.setCurrentIndex(0)
+            self.assertEqual(reopened.visual_moments.archive_account(), "本机默认归档")
+
     def test_stop_at_first_existing_like_on_current_or_later_screen(self):
         for boundary in (0, 2):
             with self.subTest(boundary=boundary):
@@ -992,3 +1032,28 @@ class VisualTest(TestCase):
             self.assertIn("[我] 看到了", txt.read_text(encoding="utf-8"))
             self.assertIn("**时间 · 2025年5月22日 10:21**", md.read_text(encoding="utf-8"))
             self.assertIn("**对方**\n> 这是一条", md.read_text(encoding="utf-8"))
+
+    def test_failed_autosave_keeps_edits_on_switch_and_retries(self):
+        from types import SimpleNamespace
+        from PySide6.QtWidgets import QApplication
+        from ui.vision import VisualChatPage
+
+        application = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            db = Archive(Path(folder) / "chat.sqlite3")
+            app = SimpleNamespace(archive=db, get=lambda work: work())
+            widget = VisualChatPage(app)
+            page = ChatPage("first", "2026-01-01", "截图文件", (0, 0, 100, 100), "原文")
+            widget.add_batch(([page], "读取完成"), "测试会话")
+            number = widget.saved_id
+            widget.editor.setPlainText("校对后的文字")
+            with patch.object(db, "save_visual_chat", return_value=None):
+                self.assertFalse(widget.flush_edits())
+                widget.select_saved(0)
+                self.assertEqual(widget.saved.currentData(), number)
+                self.assertEqual(widget.editor.toPlainText(), "校对后的文字")
+            widget.select_saved(0)
+            self.assertIsNone(widget.saved_id)
+            widget.select_saved(widget.saved.findData(number))
+            self.assertEqual(widget.editor.toPlainText(), "校对后的文字")
+            self.assertFalse(widget.unsaved)

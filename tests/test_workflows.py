@@ -40,6 +40,14 @@ class WorkflowTest(unittest.TestCase):
     def chat(self):
         return preview_file(EXAMPLES / "moect-chat.json", "sample_account").records
 
+    def test_report_history_respects_selected_account(self):
+        ids = [self.archive.save_summary("moments", Filters(account=name), "test", {})
+               for name in ("甲", "乙", "")]
+        self.archive.save_summary("messages", Filters(account="甲"), "test", {})
+        for name, expected in [("甲", ids[:1]), ("乙", ids[1:2]), ("空账号", []), ("", ids[::-1])]:
+            with self.subTest(account=name):
+                self.assertEqual([r["id"] for r in self.archive.summaries("moments", name)], expected)
+
     def test_chat_preview_repeat_stats_and_export(self):
         records = self.chat()
         self.assertEqual(self.archive.query("messages"), [])
@@ -110,11 +118,17 @@ class WorkflowTest(unittest.TestCase):
             def do_POST(self):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 payloads.append((self.path, self.headers.get("Authorization"), data))
+                if data["model"] == "rate-limited":
+                    self.send_error(429)
+                    return
                 document = {"topics": [], "decisions": [], "tasks": []}
                 content = "```json\n" + json.dumps(document) + "\n```"
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+                choice = {"message": {"content": content}}
+                if data["model"] == "truncated":
+                    choice.update(finish_reason="length", message={"content": "{"})
+                self.wfile.write(json.dumps({"choices": [choice]}).encode())
 
             def log_message(self, *args):
                 pass
@@ -134,6 +148,9 @@ class WorkflowTest(unittest.TestCase):
                         path, auth, data = payloads[-1]
                         self.assertEqual((path, auth, data["model"]), ("/v1/chat/completions", "Bearer dummy", api.model))
                         self.assertEqual(json.loads(data["messages"][-1]["content"])[0]["id"], "M1")
+                for model, hint in [("truncated", "长度上限"), ("rate-limited", "HTTP 429")]:
+                    with self.subTest(model=model), self.assertRaisesRegex(RuntimeError, hint):
+                        ApiSummary("自定义", model, address, "dummy").complete([])
             finally:
                 server.shutdown()
                 worker.join()

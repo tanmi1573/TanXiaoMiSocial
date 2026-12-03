@@ -11,7 +11,7 @@ from PySide6.QtCore import QPoint, QRect, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QMessageBox, QPlainTextEdit, QSizePolicy, QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QInputDialog, QListWidget, QMessageBox, QPlainTextEdit, QSizePolicy, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 from services.visual_chat import (
@@ -74,10 +74,14 @@ class VisualMomentsPage(VisualTaskPage):
         self.cards = {}
         self.states = {}
         self.displayed = QPixmap()
-        self.account = QLineEdit(str(app.settings.value("visual_account", "")))
-        self.account.setPlaceholderText("当前微信号或本地归档名称")
+        self.account = QComboBox()
+        self.account.setMinimumWidth(200)
         self.account.setMaximumWidth(320)
-        self.account.textChanged.connect(lambda value: app.settings.setValue("visual_account", value.strip()))
+        self.account.currentIndexChanged.connect(
+            lambda _: app.settings.setValue("visual_account", self.account.currentData() or ""))
+        previous = str(app.settings.value("visual_account", "")).strip()
+        if previous:
+            app.archive.add_account(previous)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 13, 16, 13)
         layout.setSpacing(8)
@@ -108,7 +112,8 @@ class VisualMomentsPage(VisualTaskPage):
         rules.addLayout(actions(button("连续下滑点赞", self.like_continuously, True), button("暂停", self.pause),
                                 button("最大化微信并预览", lambda: self.preview(maximize=True))))
         archive_tools = card(layout)
-        archive_tools.addLayout(actions(label("归档账号"), self.account, button("查看归档", self.open_archive)))
+        archive_tools.addLayout(actions(label("保存到"), self.account, button("新增账号", self.new_account),
+                                        button("查看归档", self.open_archive)))
         archive_tools.addLayout(actions(button("截图预览", self.preview), button("全选预览", lambda: self.table.selectAll()),
                                  button("点赞并归档所选", self.like),
                                  button("仅归档所选", self.save_selected)))
@@ -129,6 +134,33 @@ class VisualMomentsPage(VisualTaskPage):
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 1)
         layout.addWidget(split, 1)
+
+    def load_accounts(self, names):
+        preferred = str(self.app.settings.value("visual_account", "")).strip()
+        self.account.blockSignals(True)
+        self.account.clear()
+        self.account.addItem("跟随顶部账号", "")
+        for name in names:
+            self.account.addItem(name, name)
+        self.update_account_label()
+        self.account.setCurrentIndex(max(0, self.account.findData(preferred)))
+        self.account.blockSignals(False)
+
+    def update_account_label(self):
+        self.account.setItemText(0, f"跟随顶部账号（{self.app.account or '本机默认归档'}）")
+
+    def new_account(self):
+        name, accepted = QInputDialog.getText(self, "新增归档账号", "本地归档名称（例如：工作号）")
+        if not accepted:
+            return
+        saved = self.app.get(lambda: self.app.archive.add_account(name))
+        if saved is not None:
+            self.app.reload_accounts()
+            self.account.setCurrentIndex(self.account.findData(saved))
+            self.status.setText(f"已选择归档账号「{saved}」")
+
+    def archive_account(self):
+        return self.account.currentData() or self.app.account or "本机默认归档"
 
     def invalidate(self):
         self.pause()
@@ -198,14 +230,10 @@ class VisualMomentsPage(VisualTaskPage):
 
     def selection(self):
         cards = self.selected()
-        account = self.account.text().strip() or self.app.account
         if not cards or self.frame is None:
             self.app.message("请先截图并选中要处理的动态")
             return None
-        if not account:
-            self.app.message("请填写当前归档账号")
-            return None
-        return account, self.frame, cards
+        return self.archive_account(), self.frame, cards
 
     def save_selected(self):
         selection = self.selection()
@@ -243,7 +271,7 @@ class VisualMomentsPage(VisualTaskPage):
             return
         limit = self.like_limit.value()
         archive = self.app.archive if self.archive_also.isChecked() else None
-        account = self.account.text().strip() or self.app.account
+        account = self.account.currentData() or self.app.account
         one_per_author = bool(self.like_mode.currentData())
         scope = hashlib.sha256(account.casefold().encode()).hexdigest()
         checkpoint_key = "visual_like_checkpoints/" + scope
@@ -325,7 +353,7 @@ class VisualMomentsPage(VisualTaskPage):
         account, frame, cards = selection
         cards = sorted(cards, key=lambda card: card.menu[1])
         listing = "\n".join(f"{card.author} · {card.display_time} · {card.text[:55]}" for card in cards)
-        if not self.app.confirm("确认点赞所选动态", f"请确认微信正登录此归档账号　{account}\n\n"
+        if not self.app.confirm("确认点赞所选动态", f"选中的动态将保存到本地归档「{account}」。\n\n"
                                 f"将依次检查选中的 {len(cards)} 条动态并点赞。\n\n{listing}"):
             return
         def work():
@@ -347,10 +375,17 @@ class VisualMomentsPage(VisualTaskPage):
     def open_archive(self):
         if self.app.busy:
             return
-        account = self.account.text().strip() or self.app.account or "本机默认归档"
+        account = self.archive_account()
         control = self.app.account_control
+        if control.findData(account) < 0:
+            if self.app.get(lambda: self.app.archive.add_account(account)) is None:
+                return
+            self.app.reload_accounts()
         index = control.findData(account)
-        control.setCurrentIndex(max(0, index))
+        if index < 0:
+            self.app.message(f"未找到归档账号「{account}」")
+            return
+        control.setCurrentIndex(index)
         page = self.app.moments
         for edit in (page.start, page.end, page.keyword, page.kind):
             edit.clear()
@@ -429,6 +464,7 @@ class VisualChatPage(VisualTaskPage):
         self.active = -1
         self.saved_id = None
         self.conversation = ""
+        self.unsaved = False
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(420)
@@ -490,9 +526,14 @@ class VisualChatPage(VisualTaskPage):
         number = self.saved.itemData(index)
         if number == self.saved_id:
             return
-        self.flush_edits()
-        self.saved_id = number
+        if not self.flush_edits():
+            self.saved.setCurrentIndex(self.saved.findData(self.saved_id))
+            return
         stored = self.app.get(lambda: self.app.archive.visual_chat(number)) if number is not None else None
+        if number is not None and stored is None:
+            self.load_saved_titles()
+            return
+        self.saved_id = number
         title, self.conversation, pages = stored or ("", "", [])
         self.pages = [ChatPage.load(value) for value in pages]
         self.title.setText(title)
@@ -502,12 +543,13 @@ class VisualChatPage(VisualTaskPage):
 
     def queue_save(self):
         if self.pages:
+            self.unsaved = True
+            self.status.setText("校对内容等待保存")
             self.save_timer.start()
 
     def flush_edits(self):
-        if self.save_timer.isActive():
-            self.save_timer.stop()
-            self.save()
+        self.save_timer.stop()
+        return not self.unsaved or self.save()
 
     def save(self):
         if not self.pages:
@@ -516,7 +558,11 @@ class VisualChatPage(VisualTaskPage):
         number = self.app.get(lambda: self.app.archive.save_visual_chat(
             self.saved_id, title, self.conversation, [asdict(page) for page in self.pages]))
         if number is None:
+            self.unsaved = True
+            self.status.setText("保存失败。校对内容仍在编辑框内，可继续编辑或导出。")
             return False
+        self.unsaved = False
+        self.status.setText("已保存到本机")
         if number != self.saved_id or self.saved.currentText() != title:
             self.saved_id = number
             self.load_saved_titles()
@@ -595,9 +641,11 @@ class VisualChatPage(VisualTaskPage):
         if not pages:
             self.status.setText(f"没有可保存的聊天文字 · {reason}")
             return
-        self.flush_edits()
+        self.save_timer.stop()
         if name:
             if compact_name(self.conversation) != compact_name(name) and self.conversation:
+                if not self.flush_edits():
+                    return
                 self.saved_id = None
                 self.pages = []
                 self.title.setText(name)

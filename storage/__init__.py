@@ -131,6 +131,7 @@ class Archive:
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, conversation TEXT NOT NULL,
                 pages TEXT NOT NULL, updated_at INTEGER NOT NULL
             )""")
+            db.execute("CREATE TABLE IF NOT EXISTS archive_accounts (account TEXT PRIMARY KEY NOT NULL)")
 
     @contextmanager
     def connection(self):
@@ -206,7 +207,16 @@ class Archive:
 
     def accounts(self):
         with self.connection() as db:
-            return [row[0] for row in db.execute("SELECT DISTINCT account FROM sync_state ORDER BY account")]
+            return [row[0] for row in db.execute(
+                "SELECT account FROM archive_accounts UNION SELECT account FROM sync_state ORDER BY account")]
+
+    def add_account(self, name):
+        name = name.strip()
+        if not name:
+            raise ValueError("请输入本地归档名称")
+        with self.connection() as db:
+            db.execute("INSERT INTO archive_accounts(account) VALUES (?) ON CONFLICT(account) DO NOTHING", (name,))
+        return name
 
     def query(self, dataset, filters=Filters(), limit=None):
         table = table_name(dataset)
@@ -266,11 +276,13 @@ class Archive:
             return db.execute("INSERT INTO summaries VALUES(NULL,?,unixepoch(),?,?,?)",
                               (table_name(dataset), model, encode(asdict(filters)), encode(report))).lastrowid
 
-    def summaries(self, dataset):
+    def summaries(self, dataset, account=""):
         with self.connection() as db:
             return [dict(row) for row in db.execute("""
-                SELECT id,created_at,model,filters FROM summaries WHERE dataset=? ORDER BY id DESC
-            """, (table_name(dataset),))]
+                SELECT id,created_at,model,filters FROM summaries
+                WHERE dataset=? AND (?='' OR json_extract(filters, '$.account')=?)
+                ORDER BY id DESC
+            """, (table_name(dataset), account, account))]
 
     def summary(self, number):
         with self.connection() as db:

@@ -193,7 +193,8 @@ class Window(QMainWindow):
         self.api_key.textEdited.connect(lambda v: self.session_keys.update({self.provider.currentText(): v}))
         select_provider(self.provider.currentText())
         container.addWidget(label("本地 Ollama 在本机生成摘要。选择 API 服务后，生成摘要会发送筛选记录的正文、作者、时间和会话名。"))
-        container.addLayout(actions(button("停止生成报告", self.cancel_report.set)))
+        container.addLayout(actions(button("用示例测试连接", self.test_summary_connection),
+                                    button("停止生成报告", self.cancel_report.set)))
         container.addWidget(label("数据文件", "section"))
         container.addWidget(label(str(self.archive.path)))
         container.addStretch()
@@ -208,6 +209,16 @@ class Window(QMainWindow):
         if name == "Ollama":
             return Ollama(self.model.text())
         return ApiSummary(name, self.model.text(), self.endpoint.text(), self.api_key.text())
+
+    def test_summary_connection(self):
+        model = self.get(self.summary_model)
+        if model is None:
+            return
+        sample = [{"id": "M1", "author": "示例成员", "conversation": "测试会话",
+                   "time": "2026-01-01 09:00", "text": "我负责整理会议纪要。"}]
+        self.submit(f"正在用虚构消息测试 {model.model}",
+                    lambda: model.complete(sample),
+                    lambda _: self.message(f"{model.model} 已返回可解析的摘要。"))
 
     def configure_tray(self):
         menu = QMenu(self)
@@ -238,12 +249,15 @@ class Window(QMainWindow):
         self.account_control.blockSignals(True)
         self.account_control.clear()
         self.account_control.addItem("全部账号", "")
-        for account in self.archive.accounts():
+        accounts = self.archive.accounts()
+        for account in accounts:
             self.account_control.addItem(account, account)
         self.account_control.setCurrentIndex(max(0, self.account_control.findData(previous)))
         self.account_control.blockSignals(False)
+        self.visual_moments.load_accounts(accounts)
 
     def account_changed(self):
+        self.visual_moments.update_account_label()
         self.settings.setValue("active_account", self.account)
         self.visual_moments.invalidate()
         self.refresh(reset=True)
@@ -389,6 +403,9 @@ class Window(QMainWindow):
         dialog.exec()
 
     def quit_app(self):
+        if not self.visual_chat.flush_edits():
+            self.bring_forward()
+            return
         self.exiting = True
         self.pause_vision()
         self.cancel_report.set()
