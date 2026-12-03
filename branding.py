@@ -1,2 +1,2 @@
-APP_NAME = "谭晓迷社交器"
+APP_NAME = "谭小迷社交器"
 APP_SLUG = "TanXiaoMiSocial"
