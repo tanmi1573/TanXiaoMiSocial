@@ -102,8 +102,9 @@ py -3.12 -m venv .venv
 | `services/` | 聊天识别、朋友圈连续点赞、分析和导出 |
 | `sources/` | 微信窗口与截图读取、Windows OCR、文件导入 |
 | `storage/` | SQLite 归档和本地设置目录 |
+| `tests/`、`examples/` | 自动化测试、虚构样例和控件配置模板 |
+| `assets/`、`docs/` | 应用图标和历史设计文档 |
+
 
 ## 免责声明
 只用于个人事务处理，他用责任自负。OCR可能不稳定，wechat更新后似乎只能使用纯视觉实现，详问深圳马家企Q。
-| `tests/`、`examples/` | 自动化测试、虚构样例和控件配置模板 |
-| `assets/`、`docs/` | 应用图标和历史设计文档 |
