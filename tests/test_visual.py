@@ -14,7 +14,7 @@ from services.visual_chat import (
 )
 from services.visual_moments import (
     LikeAttempt, LikeCheckpoint, PostAppearance, button_centers, click_like, make_checkpoint,
-    matches_checkpoint, moments_sidebar, run_batch, run_continuous, scan,
+    matches_checkpoint, moments_sidebar, post_time_range, run_batch, run_continuous, scan,
 )
 from sources.vision import Binding, Frame, TextLine
 from sources.windows import ConnectionChanged
@@ -189,11 +189,17 @@ class MovingTimeline:
 class SmallScrollTimeline(MovingTimeline):
     def __init__(self):
         super().__init__(positions=[510, 820])
+        self.up_scrolls = 0
 
     def scroll_down(self, binding, point, stopped, *, notches=1):
         assert binding == self.binding and not stopped()
         self.scrolls += 1
         self.positions = [y - 32 * notches for y in self.positions]
+
+    def scroll_up(self, binding, point, stopped, *, notches=1):
+        assert binding == self.binding and not stopped()
+        self.up_scrolls += 1
+        self.positions = [y + 32 * notches for y in self.positions]
 
     def capture(self, binding):
         frame = super().capture(binding)
@@ -221,6 +227,182 @@ class SameAuthorTimeline(MovingTimeline):
 
 
 class VisualTest(TestCase):
+    def test_stop_at_first_existing_like_on_current_or_later_screen(self):
+        for boundary in (0, 2):
+            with self.subTest(boundary=boundary):
+                feed = MovingTimeline(positions=[230, 410, 810, 1030])
+                feed.pressed = [boundary]
+                result = run_continuous(feed, feed, 8, lambda: False, stop_on_already=True, wait=lambda _: None)
+                self.assertEqual(feed.pressed, [boundary, *range(boundary)])
+                self.assertEqual(result.presses, boundary)
+                self.assertEqual(result.outcomes[-1], (f"朋友{boundary}", "already"))
+                self.assertIn("原已赞动态", result.reason)
+                if not boundary:
+                    self.assertEqual(feed.scrolls, 0)
+
+    def test_author_quota_checks_menu_without_pressing_and_stops_at_existing_like(self):
+        class RepeatAuthor(MovingTimeline):
+            def lines(self, image, **opts):
+                return [replace(row, text="同一好友") if row.text in {"朋友0", "朋友1", "朋友2"} else row
+                        for row in super().lines(image, **opts)]
+        feed = RepeatAuthor(positions=[230, 390, 550, 800])
+        feed.pressed = [2]
+        result = run_continuous(feed, feed, 4, lambda: False, one_per_author=True, stop_on_already=True,
+                                wait=lambda _: None)
+        self.assertEqual(feed.pressed, [2, 0])
+        self.assertEqual(result.skipped_authors, 1)
+        self.assertEqual(result.outcomes, [("同一好友", "liked"), ("同一好友", "already")])
+        self.assertIn("原已赞动态", result.reason)
+
+    def test_unreadable_first_menu_pauses_before_next_post(self):
+        feed = MovingTimeline(positions=[230, 410], unclear=0)
+        result = run_continuous(feed, feed, 2, lambda: False, stop_on_already=True, wait=lambda _: None)
+        self.assertEqual(feed.pressed, [])
+        self.assertEqual(result.outcomes, [("朋友0", "review")])
+        self.assertEqual(feed.scrolls, 0)
+        self.assertIn("已暂停", result.reason)
+
+    def test_just_liked_post_with_changed_crop_and_time_is_not_a_boundary(self):
+        from services.visual_moments import scan_with_history
+        feed = MovingTimeline(positions=[230, 420])
+        def rescan(frame, ocr, history):
+            entries = scan_with_history(frame, ocr, history)
+            return [(live, source, replace(card, key="shifted-crop", display_time="昨天")
+                     if feed.pressed and card.author == "朋友0" else card) for live, source, card in entries]
+        with patch("services.visual_moments.scan_with_history", side_effect=rescan), \
+                patch("services.visual_moments.match_position", return_value=None):
+            result = run_continuous(feed, feed, 2, lambda: False, stop_on_already=True, wait=lambda _: None)
+        self.assertEqual(feed.pressed, [0, 1])
+        self.assertEqual(result.outcomes, [("朋友0", "liked"), ("朋友1", "liked")])
+
+    def test_rebuild_legacy_checkpoint_on_current_post_then_stop_on_next_run(self):
+        legacy = LikeCheckpoint("old", "", "", "")
+        for already in (False, True):
+            with self.subTest(already=already):
+                feed = MovingTimeline(positions=[230, 390])
+                if already:
+                    feed.pressed.append(0)
+                result = run_continuous(feed, feed, 103, lambda: False, stop_at=legacy,
+                                        rebuild_stop=True, one_per_author=True, wait=lambda _: None)
+                self.assertEqual(feed.pressed, [0])
+                self.assertEqual(feed.scrolls, 0)
+                self.assertEqual(result.presses, int(not already))
+                self.assertGreater(result.checkpoint.posted_before, 0)
+                again = run_continuous(feed, feed, 103, lambda: False, stop_at=result.checkpoint,
+                                       wait=lambda _: None)
+                self.assertEqual(again.reason, "已到上次点赞位置")
+                self.assertEqual(again.presses, 0)
+                self.assertEqual(feed.scrolls, 0)
+
+    def test_rebuild_without_card_or_confirmation_preserves_old_checkpoint(self):
+        feed = MovingTimeline(positions=[])
+        result = run_continuous(feed, feed, 5, lambda: False, rebuild_stop=True, wait=lambda _: None)
+        self.assertIsNone(result.checkpoint)
+        self.assertEqual(feed.scrolls, 0)
+        feed = MovingTimeline(positions=[230, 390])
+        with patch("services.visual_moments.click_like", return_value=LikeAttempt("review", feed.capture(feed.binding), 1)):
+            result = run_continuous(feed, feed, 5, lambda: False, rebuild_stop=True, wait=lambda _: None)
+        self.assertIsNone(result.checkpoint)
+        self.assertEqual(len(result.outcomes), 1)
+        self.assertEqual(feed.scrolls, 0)
+
+    def test_article_timestamp_recovered_from_sharpened_row_then_liked(self):
+        class Article(MovingTimeline):
+            def lines(self, image, **options):
+                if options.get("enlarge") == 3 and image.height == 29:
+                    return [TextLine("8 小时前 公众号", 222, 7, 316, 21)]
+                return [replace(line, text="8 刂公号") if line.text == "5小时前" else line
+                        for line in super().lines(image, **options)]
+
+        feed = Article(positions=[230])
+        result = run_continuous(feed, feed, 1, lambda: False, wait=lambda _: None)
+        self.assertEqual(result.presses, 1)
+        self.assertEqual(feed.scrolls, 0)
+
+    def test_newer_post_is_liked_before_first_scroll_and_older_is_untouched(self):
+        class Feed(MovingTimeline):
+            def lines(self, image, **options):
+                return [replace(line, text="10分钟前" if line.top == self.positions[0] - 7 else "3天前")
+                        if line.text == "5小时前" else line for line in super().lines(image, **options)]
+        feed = Feed(positions=[230, 390])
+        now = timestamp("2026-12-03 18:00:00")
+        low, high = post_time_range("昨天", now)
+        marker = LikeCheckpoint("unseen", "", "", "", posted_after=low, posted_before=high)
+        with patch("services.visual_moments.time.time", return_value=now):
+            result = run_continuous(feed, feed, 3, lambda: False, stop_at=marker, wait=lambda _: None)
+        self.assertEqual(feed.pressed, [0])
+        self.assertEqual(feed.scrolls, 0)
+        self.assertIn("更早", result.reason)
+
+    def test_scrolls_are_bounded_when_entire_feed_is_unreadable(self):
+        feed = MovingTimeline()
+        with patch("services.visual_moments.scan_with_history", return_value=[]), \
+                patch("services.visual_moments.advance_feed", return_value=(
+                    feed.capture(feed.binding), 100, True, 0)) as scroll:
+            result = run_continuous(feed, feed, 2, lambda: False, wait=lambda _: None)
+        self.assertLessEqual(scroll.call_count, 8)
+        self.assertEqual(feed.pressed, [])
+        self.assertIn("完整动态", result.reason)
+
+    def test_three_cards_recover_middle_timestamp_with_local_ocr(self):
+        class MissedMiddle(MovingTimeline):
+            def lines(self, image, **options):
+                if options.get("enlarge") == 2.4:
+                    return [TextLine("5小时前", 384 - 162, 7, 432 - 162, 21)]
+                rows = super().lines(image, **options)
+                return [line for line in rows if line.text != "5小时前" or line.top != 383]
+
+        screen = MissedMiddle(positions=[230, 390, 550])
+        cards = scan(screen.capture(screen.binding), screen)
+        self.assertEqual([c.author for c in cards], ["朋友0", "朋友1", "朋友2"])
+
+    def test_like_and_archive_post_taller_than_two_viewports(self):
+        class TallPost(MovingTimeline):
+            def __init__(self):
+                super().__init__(positions=[1490])
+                self.content = Image.new("RGB", (882, 1570), "#fafafa")
+                draw = ImageDraw.Draw(self.content)
+                draw.rectangle((332, 172, 371, 212), fill="#3472a8")
+                for y, color in [(180, "red"), (208, "green"), (1483, "blue")]:
+                    draw.rectangle((384, y, 430, y+4), fill=color)
+                for y in range(245, 1450, 9):
+                    draw.line((420, y, 470 + (y % 175), y), fill=(15, y % 190, 121))
+                for x in (824, 832):
+                    draw.ellipse((x-2, 1488, x+2, 1492), fill=(87,107,149))
+
+            def capture(self, binding):
+                delta = 1490 - self.positions[0]
+                image = Image.new("RGB", (882, 640), "#fafafa")
+                image.paste(self.content.crop((0, 100+delta, 882, 640+delta)), (0, 100))
+                if self.opened is not None:
+                    y = self.positions[0]
+                    draw = ImageDraw.Draw(image)
+                    draw.rectangle((627, y-15, 806, y+15), fill="#505451")
+                    if self.pressed:
+                        draw.ellipse((648, y-6, 664, y+8), fill="#e94f52")
+                return Frame(binding, image)
+
+            def lines(self, image, **options):
+                if image.height < 100 or image.width != 750:
+                    return super().lines(image, **options) if image.height < 100 else []
+                names = {(255,0,0): "长动态作者", (0,128,0): "长正文", (0,0,255): "5小时前"}
+                rows = []
+                for y in range(1, image.height):
+                    color = image.getpixel((252, y))
+                    if color in names and image.getpixel((252,y-1)) != color:
+                        rows.append(TextLine(names[color], 252, y, 299, y+14))
+                return rows
+
+        screen = TallPost()
+        with TemporaryDirectory() as folder:
+            archive = Archive(Path(folder) / "archive.sqlite3")
+            result = run_continuous(screen, screen, 1, lambda: False, archive=archive,
+                                    account="test", wait=lambda _: None)
+            self.assertEqual(result.outcomes, [("长动态作者", "liked")])
+            path = archive.query("moments")[0]["details"]["resources"][0]["path"]
+            with Image.open(path) as screenshot:
+                self.assertGreater(screenshot.height, 1280)
+
     def test_blue_ellipsis_is_matched_to_complete_card(self):
         plain, menu, _ = fixture()
         self.assertEqual(button_centers(plain.image, plain.scale), [(828, 300)])
@@ -383,8 +565,21 @@ class VisualTest(TestCase):
         screen = SimulatedScreen(frames)
         result = click_like(screen, plain, card, MissingGlyphOCR(), lambda: False, wait=lambda _: None)
         self.assertTrue(result.pressed)
-        self.assertEqual(len(screen.clicks), 2)
+        self.assertEqual(sum(pressed for _, pressed in screen.clicks), 1)
         self.assertEqual(result.state, "review")  # OCR also omitted the verification label.
+
+    def test_fading_pointer_in_blank_margin_preserves_card_identity(self):
+        from services.visual_moments import matches_under_menu
+        plain = fixture()[0]
+        card = scan(plain, FixtureOCR())[0]
+        a, b, c, d = card.identity_crop
+        pos = (c-32, d-28, c-8, d-4)
+        glow = Frame(plain.binding, plain.image.copy())
+        ImageDraw.Draw(glow.image).ellipse(pos, fill="#d9effa")
+        self.assertTrue(matches_under_menu(glow, card, plain))
+        moved = Frame(plain.binding, plain.image.copy())
+        ImageDraw.Draw(moved.image).rectangle((a+20,b+4,a+30,b+14), fill="red")
+        self.assertFalse(matches_under_menu(moved, card, plain))
 
     def test_no_like_click_when_menu_has_no_reliable_state(self):
         plain = fixture()[0]
@@ -392,7 +587,29 @@ class VisualTest(TestCase):
         screen = SimulatedScreen([plain, plain])
         attempt = click_like(screen, plain, card, FixtureOCR(), lambda: False, wait=lambda _: None)
         self.assertEqual(attempt.state, "review")
-        self.assertEqual(screen.clicks, [(card.menu, False)])
+        self.assertEqual(screen.clicks, [(card.menu, False)] * 2)
+
+    def test_dropped_click_is_retried_only_with_budget_and_a_fresh_menu(self):
+        plain, ready, liked = fixture()
+        card = scan(plain, FixtureOCR())[0]
+        for remaining in (1, 2):
+            screen = SimulatedScreen([plain, ready, ready, plain, ready, liked])
+            result = click_like(screen, plain, card, FixtureOCR(), lambda: False,
+                                wait=lambda _: None, remaining=remaining)
+            self.assertEqual(result.state, "liked" if remaining == 2 else "review")
+            self.assertEqual(result.presses, remaining)
+            self.assertEqual(sum(pressed for _, pressed in screen.clicks), remaining)
+
+    def test_delayed_like_is_confirmed_without_another_press(self):
+        plain, ready, liked = fixture()
+        card = scan(plain, FixtureOCR())[0]
+        screen = SimulatedScreen([plain, ready, ready, liked])
+        def wait(delay):
+            if delay == .40:
+                screen.index = 3
+        result = click_like(screen, plain, card, FixtureOCR(), lambda: False, wait=wait)
+        self.assertEqual((result.state, result.presses), ("liked", 1))
+        self.assertEqual(len(screen.clicks), 2)
 
     def test_continuous_likes_discover_cards_outside_the_first_screen(self):
         screen = MovingTimeline(positions=[230, 390, 700, 890])
@@ -443,6 +660,7 @@ class VisualTest(TestCase):
         result = run_continuous(screen, screen, 3, lambda: False, stop_at=marker, wait=lambda _: None)
         self.assertEqual(result.reason, "已到上次点赞位置")
         self.assertEqual(screen.pressed, [0])
+        self.assertGreater(screen.up_scrolls, 0)
         self.assertLessEqual(screen.scrolls, 2)
 
     def test_same_author_and_text_with_different_pictures_are_distinct(self):
@@ -451,14 +669,30 @@ class VisualTest(TestCase):
         self.assertEqual(result.outcomes, [("同一作者", "liked")] * 2)
         self.assertEqual(screen.pressed, [0, 1])
 
-    def test_one_per_author_skips_only_after_a_new_press(self):
+    def test_one_per_author_counts_an_existing_like(self):
         screen = SameAuthorTimeline(positions=[230, 390, 550], max_scrolls=0)
         screen.pressed = [0]
         result = run_continuous(screen, screen, 3, lambda: False, one_per_author=True, wait=lambda _: None)
-        self.assertEqual(result.outcomes, [("同一作者", "already"), ("同一作者", "liked")])
-        self.assertEqual(screen.pressed, [0, 1])
-        self.assertEqual(result.presses, 1)
+        self.assertEqual(result.outcomes, [("同一作者", "already")])
+        self.assertEqual(screen.pressed, [0])
+        self.assertEqual(result.presses, 0)
+        self.assertEqual(result.skipped_authors, 2)
+
+    def test_author_limit_matches_rendered_nickname_despite_ocr_drift(self):
+        class Drift(MovingTimeline):
+            def capture(self, binding):
+                frame = super().capture(binding)
+                draw = ImageDraw.Draw(frame.image)
+                for index, y in enumerate(self.positions):
+                    name = "Joe" if index < 2 else "Jane"
+                    draw.text((384, y-114), name, fill=(70, 88, 130))
+                return frame
+
+        screen = Drift(positions=[230, 700, 890], max_scrolls=3)
+        result = run_continuous(screen, screen, 2, lambda: False, one_per_author=True, wait=lambda _: None)
+        self.assertEqual(screen.pressed, [0, 2])
         self.assertEqual(result.skipped_authors, 1)
+        self.assertGreater(screen.scrolls, 0)
 
     def test_one_per_author_continues_with_another_author(self):
         class TwoAuthors(MovingTimeline):
@@ -483,6 +717,70 @@ class VisualTest(TestCase):
         self.assertEqual(result.checkpoint.key, first.key)
         self.assertNotEqual(result.checkpoint.key, marker.key)
 
+    def test_missing_checkpoint_never_spends_even_one_like(self):
+        original = MovingTimeline(positions=[230, 390, 550])
+        marker = run_continuous(original, original, 3, lambda: False, wait=lambda _: None).checkpoint
+        for missing in ("deleted", "below"):
+            with self.subTest(missing=missing):
+                class ChangedFeed(MovingTimeline):
+                    def lines(self, image, **options):
+                        lines = super().lines(image, **options)
+                        if missing == "below":
+                            return [replace(line, text="旧动态" + line.text) if line.text in {"朋友0", "朋友1"}
+                                    else line for line in lines]
+                        return lines
+
+                # No third post from the original run is present on any page.
+                feed = ChangedFeed(positions=[230, 590], max_scrolls=2)
+                result = run_continuous(feed, feed, 1, lambda: False, stop_at=marker, wait=lambda _: None)
+                self.assertEqual(feed.pressed, [])
+                self.assertGreater(feed.scrolls, 0)
+                self.assertIn("未找到上次点赞位置", result.reason)
+                self.assertIsNone(result.checkpoint)
+
+    def test_checkpoint_round_trip_from_settings_and_first_visible_boundary(self):
+        from PySide6.QtCore import QSettings
+        feed = MovingTimeline(positions=[230, 390, 550])
+        marker = run_continuous(feed, feed, 1, lambda: False, wait=lambda _: None).checkpoint
+        with TemporaryDirectory() as folder:
+            path = str(Path(folder) / "settings.ini")
+            settings = QSettings(path, QSettings.Format.IniFormat)
+            settings.setValue("visual_like_checkpoints/test", asdict(marker))
+            settings.sync()
+            del settings
+            loaded = LikeCheckpoint.load(QSettings(path, QSettings.Format.IniFormat).value("visual_like_checkpoints/test"))
+            self.assertEqual(loaded, marker)
+        self.assertEqual(LikeCheckpoint.load({k: v for k, v in asdict(marker).items() if k != "avatar"}).key, marker.key)
+        for once in (False, True):
+            with self.subTest(once=once):
+                second = MovingTimeline(positions=[230, 390, 550])
+                result = run_continuous(second, second, 3, lambda: False, one_per_author=once,
+                                        stop_at=loaded, wait=lambda _: None)
+                self.assertEqual(second.pressed, [])
+                self.assertEqual(second.scrolls, 0)
+                self.assertEqual(result.reason, "已到上次点赞位置")
+
+    def test_unplanned_post_after_checkpoint_disappears_is_not_clicked(self):
+        class ChangingFeed(MovingTimeline):
+            def capture(self, binding):
+                frame = super().capture(binding)
+                if self.pressed:
+                    y = self.positions[1]
+                    ImageDraw.Draw(frame.image).rectangle((384, y-82, 530, y-55), fill="red")
+                return frame
+
+            def lines(self, image, **options):
+                return [replace(line, text="changed") if self.pressed and line.text == "正文1" else line
+                        for line in super().lines(image, **options)]
+
+        feed = ChangingFeed(positions=[230, 390, 550])
+        frame = feed.capture(feed.binding)
+        boundary = scan(frame, feed)[1]
+        marker = make_checkpoint(boundary, PostAppearance.from_card(frame, boundary))
+        result = run_continuous(feed, feed, 3, lambda: False, stop_at=marker, wait=lambda _: None)
+        self.assertEqual(feed.pressed, [0])
+        self.assertIn("已停止", result.reason)
+
     def test_checkpoint_visual_match_works_after_relative_time_changes(self):
         screen = MovingTimeline()
         frame = screen.capture(screen.binding)
@@ -493,6 +791,19 @@ class VisualTest(TestCase):
         self.assertEqual(loaded, marker)
         self.assertTrue(matches_checkpoint(loaded, replace(first, key="new-crop"), replace(picture, display_time="昨天")))
         self.assertFalse(matches_checkpoint(loaded, second, replace(picture, author=second.author)))
+
+    def test_checkpoint_uses_avatar_and_content_after_nickname_ocr_changes(self):
+        feed = MovingTimeline()
+        frame = feed.capture(feed.binding)
+        card = scan(frame, feed)[0]
+        x, y, _, _ = card.name_box
+        ImageDraw.Draw(frame.image).rectangle((x-32, y, x-20, y+20), fill="yellow")
+        picture = PostAppearance.from_card(frame, card)
+        marker = make_checkpoint(card, picture)
+        changed = replace(card, key="new-crop", author="other OCR spelling", display_time="昨天")
+        self.assertTrue(matches_checkpoint(marker, changed, PostAppearance.from_card(frame, changed)))
+        ImageDraw.Draw(frame.image).rectangle((x-42, y, x-20, y+20), fill="black")
+        self.assertFalse(matches_checkpoint(marker, changed, PostAppearance.from_card(frame, changed)))
 
     def test_checkpoint_is_checked_even_when_the_author_already_got_a_like(self):
         screen = SameAuthorTimeline(positions=[230, 390, 550])

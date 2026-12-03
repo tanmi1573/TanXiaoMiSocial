@@ -31,7 +31,9 @@ def parser():
         if name in {"export", "summary", "weekly"}:
             action.add_argument("--out", type=Path, required=True)
         if name == "summary":
-            action.add_argument("--model", required=True)
+            action.add_argument("--model", default="")
+            action.add_argument("--provider", choices=("Ollama", "DeepSeek", "千问", "OpenAI", "自定义"), default="Ollama")
+            action.add_argument("--base-url", default="", help="自定义 Chat Completions 服务地址")
     context = actions.add_parser("context")
     context.add_argument("ref")
     actions.add_parser("inspect-ui", help="列出微信公开无障碍控件")
@@ -44,7 +46,7 @@ def emit(value):
 
 
 def dispatch(args):
-    from services.reports import (Ollama, coverage, export_records, report_markdown, statistics,
+    from services.reports import (ApiSummary, Ollama, coverage, export_records, report_markdown, statistics,
                                   summarize, weekly, write_output)
 
     if args.action == "inspect-ui":
@@ -83,7 +85,12 @@ def dispatch(args):
     elif args.action == "export":
         export_records(dataset, rows, args.out)
     else:
-        report = weekly(rows) if args.action == "weekly" else summarize(rows, Ollama(args.model))
+        if args.action == "weekly":
+            report = weekly(rows)
+        else:
+            model = (Ollama(args.model) if args.provider == "Ollama"
+                     else ApiSummary(args.provider, args.model, args.base_url))
+            report = summarize(rows, model)
         write_output(args.out, report_markdown(report) if args.out.suffix.lower() == ".md" else report)
         archive.save_summary(dataset, filters, report["model"], report)
 

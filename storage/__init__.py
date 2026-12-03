@@ -174,6 +174,24 @@ class Archive:
             """, ((dataset, account, scope, ts) for (account, scope), ts in newest.items()))
         return count
 
+    def delete_moments(self, rows):
+        """Delete the displayed records, including when other writers are active."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            count = db.executemany("""
+                DELETE FROM moments WHERE id=:id AND account=:account AND scope=:scope
+                    AND source=:source AND identity=:identity
+            """, rows).rowcount
+            for account, scope in {(r["account"], r["scope"]) for r in rows}:
+                key = (account, scope)
+                newest = db.execute("SELECT max(ts) FROM moments WHERE account=? AND scope=?", key).fetchone()[0]
+                if newest is None:
+                    db.execute("DELETE FROM sync_state WHERE dataset='moments' AND account=? AND scope=?", key)
+                else:
+                    db.execute("UPDATE sync_state SET newest=?, updated_at=unixepoch() "
+                               "WHERE dataset='moments' AND account=? AND scope=?", (newest, *key))
+            return count
+
     def scopes(self, dataset, account=""):
         table = table_name(dataset)
         with self.connection() as db:

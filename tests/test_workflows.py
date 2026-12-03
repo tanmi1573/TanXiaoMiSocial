@@ -14,6 +14,23 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 class WorkflowTest(unittest.TestCase):
+    def test_delete_only_selected_moment_and_refresh_author_counts(self):
+        from tempfile import TemporaryDirectory
+        from storage import Record
+        with TemporaryDirectory() as folder:
+            archive = Archive(Path(folder) / "test.sqlite3")
+            rows = [Record("demo", "one", "作者", "作者", "", i, "text", str(i),
+                           "test", str(i), {}) for i in (1, 2)]
+            archive.ingest("moments", rows)
+            archive.ingest("messages", rows)
+            selected = archive.query("moments")[:1]
+            self.assertEqual(archive.delete_moments(selected), 1)
+            reopened = Archive(archive.path)
+            self.assertEqual([r["body"] for r in reopened.query("moments")], ["1"])
+            self.assertEqual(len(reopened.query("messages")), 2)
+            self.assertEqual(reopened.scopes("moments")[0]["count"], 1)
+            self.assertEqual(reopened.delete_moments(selected), 0)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -82,6 +99,44 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("图片动态", report_markdown(report))
         self.assertIn("https://example.com/hike", report_markdown(report))
         self.assertIn("出游与户外", report_markdown(report))
+
+    def test_api_summary_presets_and_http_response(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from services.reports import API_PROVIDERS, ApiSummary
+
+        payloads = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                payloads.append((self.path, self.headers.get("Authorization"), data))
+                document = {"topics": [], "decisions": [], "tasks": []}
+                content = "```json\n" + json.dumps(document) + "\n```"
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                for provider, (base, default, _) in API_PROVIDERS.items():
+                    with self.subTest(provider=provider):
+                        address = f"http://127.0.0.1:{server.server_port}/v1"
+                        api = ApiSummary(provider, default or "fixture", address, "dummy")
+                        self.assertEqual(api.url, (base or address) + "/chat/completions")
+                        # Exercise the provider's request against the same local HTTP server.
+                        api.url = address + "/chat/completions"
+                        self.assertEqual(api.complete([{"id": "M1", "text": "demo"}])["topics"], [])
+                        path, auth, data = payloads[-1]
+                        self.assertEqual((path, auth, data["model"]), ("/v1/chat/completions", "Bearer dummy", api.model))
+                        self.assertEqual(json.loads(data["messages"][-1]["content"])[0]["id"], "M1")
+            finally:
+                server.shutdown()
+                worker.join()
 
     def test_summary_rejects_out_of_scope_refs_and_preserves_deadline(self):
         self.archive.ingest("messages", self.chat())

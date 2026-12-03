@@ -4,11 +4,11 @@ from datetime import datetime, timedelta
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QGridLayout, QInputDialog, QLineEdit, QListWidget, QListWidgetItem,
-    QSplitter, QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
+    QMessageBox, QSplitter, QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from services.reports import (
-    Ollama, coverage, coverage_text, export_records, record_text, report_markdown, statistics,
+    ApiSummary, coverage, coverage_text, export_records, record_text, report_markdown, statistics,
     summarize, weekly, write_output,
 )
 from storage import BEIJING, Filters, show_time
@@ -64,7 +64,19 @@ class ArchivePage(QWidget):
         self.table = new_table(["引用", "时间", "会话" if dataset == "messages" else "作者",
                                 "发送者" if dataset == "messages" else "类型", "内容"])
         self.table.cellDoubleClicked.connect(self.detail)
-        self.views.addTab(self.table, "记录")
+        if dataset == "moments":
+            records_page = QWidget()
+            records_layout = QVBoxLayout(records_page)
+            records_layout.setContentsMargins(0, 0, 0, 0)
+            self.delete_button = button("删除选中记录", self.delete_selection)
+            self.delete_button.setEnabled(False)
+            self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+            self.table.itemSelectionChanged.connect(self.selection_changed)
+            records_layout.addWidget(self.table)
+            records_layout.addLayout(actions(self.delete_button, label("按 Ctrl 或 Shift 可多选")))
+            self.views.addTab(records_page, "记录")
+        else:
+            self.views.addTab(self.table, "记录")
 
         stats_page, report_page = QWidget(), QWidget()
         stats_layout, report_layout = QVBoxLayout(stats_page), QVBoxLayout(report_page)
@@ -97,7 +109,7 @@ class ArchivePage(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 13, 16, 13)
         outer.addWidget(label("聊天归档" if dataset == "messages" else "朋友圈归档", "section"))
-        outer.addWidget(split)
+        outer.addWidget(split, 1)
 
     def refresh(self, reset=False):
         selected = {item.data(ROLE) for item in self.scopes.selectedItems()} if not reset else set()
@@ -152,6 +164,8 @@ class ArchivePage(QWidget):
         return records[:750], coverage(records)
 
     def display_records(self, records, info):
+        if self.dataset == "moments":
+            self.displayed_moments = {row["ref"]: row for row in records}
         fill(self.table, [
             ((r["ref"], r["time"], r["title"], r["actor"] if self.dataset == "messages" else r["kind"],
               record_text(r)), r["ref"])
@@ -159,7 +173,40 @@ class ArchivePage(QWidget):
         ])
         extra = f" · 最近 {len(records)} 条显示在表格，导出包含全部匹配记录" if info["count"] > len(records) else ""
         self.info.setText(coverage_text(info) + extra)
-        self.views.setCurrentWidget(self.table)
+        self.views.setCurrentIndex(0)
+
+    def selection_changed(self):
+        count = len(self.table.selectionModel().selectedRows())
+        self.delete_button.setEnabled(count > 0)
+        self.delete_button.setText(f"删除选中记录（{count}）" if count else "删除选中记录")
+
+    def delete_selection(self):
+        if self.app.busy:
+            self.app.statusBar().showMessage("请等待当前任务完成后再删除")
+            return
+        refs = [self.table.item(i.row(), 0).data(ROLE) for i in self.table.selectionModel().selectedRows()]
+        if not refs:
+            return
+        rows = [self.displayed_moments[ref] for ref in refs]
+        preview = "\n".join(f"{r['ref']}　{r['actor']}　{r['time']}" for r in rows[:5])
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("删除本地朋友圈归档")
+        dialog.setText(f"删除选中的 {len(rows)} 条本地记录？")
+        dialog.setInformativeText(preview + "\n\n截图文件保留在数据目录。")
+        remove = dialog.addButton("删除记录", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() != remove:
+            return
+        def done(count):
+            self.stats = self.report = None
+            self.stats_view.clear()
+            self.report_view.clear()
+            self.app.reload_accounts()
+            self.app.refresh()
+            self.app.statusBar().showMessage(f"已删除 {count} 条本地朋友圈记录")
+        self.app.submit("正在删除选中的朋友圈记录", lambda: self.app.archive.delete_moments(rows), done)
 
     def detail(self, index, _column):
         self.app.open_context(self.table.item(index, 0).data(ROLE))
@@ -214,7 +261,7 @@ class ArchivePage(QWidget):
         self.app.submit("正在导出原文", work, lambda count: self.app.statusBar().showMessage(f"已导出 {count} 条至 {path}"))
 
     def ai_report(self):
-        model = self.app.get(lambda: Ollama(self.app.model.text()))
+        model = self.app.get(self.app.summary_model)
         if model is None:
             return
         self.request_report(model)
@@ -230,6 +277,14 @@ class ArchivePage(QWidget):
         filters = self.app.get(self.filters)
         if filters is None:
             return
+        if isinstance(model, ApiSummary):
+            scope = "、".join(filters.scopes) or "全部作者或会话"
+            detail = (f"将当前筛选范围内的记录发送到 {model.url} 生成摘要。\n"
+                      f"账号　{filters.account or '全部'}\n范围　{scope}\n"
+                      f"日期　{filters.start or '不限'} ～ {filters.end or '不限'}\n"
+                      f"关键词　{filters.keyword or '不限'}　类型　{filters.kind or '不限'}")
+            if not self.app.confirm("生成 API 摘要", detail):
+                return
         self.views.setCurrentIndex(2)
         self.app.cancel_report.clear()
         def work():

@@ -6,13 +6,13 @@ import time
 import unicodedata
 from collections import Counter, deque
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
 
 from sources.vision import Frame, compact
 from sources.windows import ConnectionChanged
@@ -26,6 +26,8 @@ TIMELINE_TIME = re.compile(
 STATUS = {"liked": "已点赞", "already": "已经点赞", "archived": "仅归档",
           "review": "待复核", "hidden": "未操作"}
 MAX_CONTINUOUS_LIKES = 150
+MAX_STOP_SCROLLS = 8
+MAX_UNREADABLE_SCROLLS = 8
 
 
 @dataclass(frozen=True)
@@ -37,13 +39,19 @@ class MomentCard:
     menu: tuple
     crop: tuple
     identity_crop: tuple
+    name_box: tuple = ()
 
 
 @dataclass(frozen=True)
 class LikeAttempt:
     state: str
     frame: Frame
-    pressed: bool = False
+    presses: int = 0
+    relocated: MomentCard | None = None
+
+    @property
+    def pressed(self):
+        return self.presses > 0
 
 
 @dataclass(frozen=True)
@@ -52,6 +60,9 @@ class LikeCheckpoint:
     author: str
     text_signature: str
     thumbnail: str
+    avatar: str = ""
+    posted_after: int = 0
+    posted_before: int = 0
 
     @classmethod
     def load(cls, value):
@@ -61,7 +72,10 @@ class LikeCheckpoint:
             point = cls(**value)
             if (not all(isinstance(item, str)
                         for item in (point.key, point.author, point.text_signature, point.thumbnail))
-                    or not point.key or (point.thumbnail and len(bytes.fromhex(point.thumbnail)) != 64 * 48)):
+                    or not point.key or (point.thumbnail and len(bytes.fromhex(point.thumbnail)) != 64 * 48)
+                    or not isinstance(point.avatar, str) or (point.avatar and len(bytes.fromhex(point.avatar)) != 12 * 12 * 3)
+                    or not all(type(t) is int for t in (point.posted_after, point.posted_before))
+                    or not 0 <= point.posted_after <= point.posted_before):
                 return None
             return point
         except (TypeError, ValueError):
@@ -77,6 +91,7 @@ class ContinuousLikes:
     archive_error: str = ""
     checkpoint: LikeCheckpoint | None = None
     skipped_authors: int = 0
+    extra_presses: int = 0
 
 
 @dataclass(frozen=True)
@@ -86,6 +101,10 @@ class PostAppearance:
     text: str
     image: Image.Image
     scale: float
+
+    @classmethod
+    def from_card(cls, frame, card):
+        return cls(card.author, card.display_time, card.text, frame.image.crop(card.crop), frame.scale)
 
 
 def near_time(text):
@@ -101,9 +120,38 @@ def image_key(image, crop):
     return hashlib.sha256(f"{region.width}x{region.height}:".encode() + region.tobytes()).hexdigest()
 
 
+def post_time_range(label, now):
+    """Conservative publication bounds for a time label observed in this frame."""
+    if label == "刚刚":
+        return now - 120, now
+    relative = re.fullmatch(r"(\d+)(秒|分钟|小时|天)前?", label)
+    if relative:
+        n = int(relative[1])
+        unit = {"秒": 1, "分钟": 60, "小时": 3600, "天": 86400}[relative[2]]
+        if n * unit > now:
+            return 0, 0
+        return max(0, now - (n + 1) * unit - 60), min(now, now - max(0, n - 1) * unit + 60)
+    today = datetime.fromtimestamp(now, BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
+    if label.startswith(("昨天", "前天")):
+        day = today - timedelta(days=1 if label.startswith("昨天") else 2)
+    else:
+        date = re.fullmatch(r"(?:(\d{4})[年/-])?(\d{1,2})[月/-](\d{1,2})日?", label)
+        if not date:
+            return 0, 0
+        try:
+            day = today.replace(year=int(date[1] or today.year), month=int(date[2]), day=int(date[3]))
+            if day > today and not date[1]:
+                day = day.replace(year=day.year - 1)
+            if day > today:
+                return 0, 0
+        except ValueError:
+            return 0, 0
+    return int(day.timestamp()), int((day + timedelta(days=1)).timestamp())
+
+
 def button_centers(image, scale, *, region=None):
     width, height = image.size
-    left = max(round(width * .75), width - round(95 * scale))
+    left = max(round(width * .75), width - round(190 * scale))
     right = width - round(22 * scale)
     top, bottom = round(96 * scale), height - round(17 * scale)
     if region:
@@ -152,7 +200,17 @@ def avatar_present(image, line, anchor, scale):
         pixels = region.resize((14, 14)).get_flattened_data()
         return sum(max(rgb) - min(rgb) > 16 or max(rgb) < 170 for rgb in pixels)
 
-    return colored_pixels(avatar) >= 38 and colored_pixels(above) < 60
+    if colored_pixels(above) >= 60:
+        return False
+    if colored_pixels(avatar) >= 38:
+        return True
+    # WeChat also renders a light gray placeholder avatar. Require the blue
+    # author label and contrast with the empty strip immediately above it.
+    name = image.crop((x, y, min(image.width, round(line.right)), max(y + 1, round(line.bottom))))
+    blue = sum(b - r > 15 and b >= g and r < 160 for r, g, b in name.get_flattened_data())
+    backdrop = ImageStat.Stat(above.convert("L")).median[0]
+    shaded = sum(px < backdrop - 7 for px in avatar.convert("L").resize((14, 14)).get_flattened_data())
+    return blue >= 4 and shaded >= 34
 
 
 def moments_sidebar(frame, ocr):
@@ -173,20 +231,35 @@ def moments_sidebar(frame, ocr):
                 if round(47 * scale) <= start <= round(83 * scale) and x - start >= round(130 * scale):
                     spans.setdefault((start, x), []).append(y)
                 start = None
-    if not spans:
-        return None
-    (start, end), rows = max(spans.items(), key=lambda row: len(row[1]))
-    if len(rows) < 5 or rows[-1] - rows[0] < round(25 * scale):
-        return None
-    item = image.crop((start + round(34 * scale), rows[0], min(end, start + round(152 * scale)),
-                       rows[-1] + 1))
-    text = item.convert("L").point(lambda px: 0 if px >= 186 else 255)
-    if any("朋友圈" in compact(line.text) for line in ocr.lines(text, enlarge=2.2)):
-        return end
+    if spans:
+        (start, end), rows = max(spans.items(), key=lambda row: len(row[1]))
+        if len(rows) >= 5 and rows[-1] - rows[0] >= round(25 * scale):
+            item = image.crop((start + round(34 * scale), rows[0], min(end, start + round(152 * scale)),
+                               rows[-1] + 1))
+            text = item.convert("L").point(lambda px: 0 if px >= 186 else 255)
+            if any("朋友圈" in compact(line.text) for line in ocr.lines(text, enlarge=2.2)):
+                return end
+    # The pointer can cover the selected label. Verify the Discover heading,
+    # first-row selection and the white Moments icon to its left.
+    row = round(104 * scale)
+    start = round(203 * scale)
+    if row < image.height and start < right:
+        def green(x):
+            r, g, b = image.getpixel((x, row))
+            return g >= 118 and g - r >= 52 and g - b >= 29
+        if green(start):
+            end = next((x for x in range(start, right) if not green(x)), None)
+            if end is not None:
+                nav = image.crop((round(68 * scale), round(35 * scale), end, round(177 * scale)))
+                labels = {compact(line.text) for line in ocr.lines(nav, enlarge=1.6)}
+                icon = image.crop(tuple(round(v * scale) for v in (76, 91, 98, 116))).convert("L")
+                light = sum(icon.histogram()[222:])
+                if "发现" in labels and light >= 16 * scale * scale:
+                    return end
     return None
 
 
-def scan(frame, ocr):
+def scan(frame, ocr, *, menu_rows=None):
     image, scale = frame.image, frame.scale
     width, height = image.size
     feed_left = moments_sidebar(frame, ocr)
@@ -218,15 +291,53 @@ def scan(frame, ocr):
     for x, y in centers:
         aligned = [line for line in lines if feed_left + round(32 * scale) <= line.left < x - 100 * scale
                    and abs(line.center_y - y) <= 10 * scale and near_time(line.text)]
+        if not aligned:
+            # A whole-feed OCR pass often merges a small timestamp into nearby text.
+            left = feed_left + round(30 * scale)
+            top = max(0, y - round(14 * scale))
+            if x - round(22 * scale) <= left:
+                continue
+            band = image.crop((left, top, x - round(22 * scale), y + round(15 * scale)))
+            aligned = [replace(line, left=line.left + left, right=line.right + left,
+                               top=line.top + top, bottom=line.bottom + top)
+                       for line in ocr.lines(band, enlarge=2.4, grayscale=True)
+                       if near_time(line.text) and abs(line.center_y + top - y) <= 10 * scale]
+            if not aligned and min(image.getpixel((x, max(0, y - round(6 * scale))))) > 215:
+                # Gray timestamps next to blue article credits lose strokes in whole-feed OCR.
+                # A tight, sharpened row preserves the numeric prefix and the timestamp anchor.
+                top = max(0, y - 14)
+                band = image.crop((left, top, x - round(22 * scale), y + 15))
+                sharpened = ImageOps.autocontrast(band.convert("L")).filter(ImageFilter.SHARPEN)
+                aligned = [replace(line, left=line.left + left, right=line.right + left,
+                                   top=line.top + top, bottom=line.bottom + top)
+                           for line in ocr.lines(sharpened, enlarge=3)
+                           if near_time(line.text) and abs(line.center_y + top - y) <= 10 * scale]
         if len(aligned) != 1:
             continue
         timestamp = aligned[0]
-        authors = [line for line in lines if lower < line.top < y - 18 * scale and len(line.text) <= 65
+        if menu_rows is not None:
+            menu_rows.append((x, y))
+        # A verified footer bounds the next card even if this author was unreadable.
+        start = lower
+        if compact(timestamp.text) == near_time(timestamp.text):
+            lower = y + round(11 * scale)
+        authors = [line for line in lines if start < line.top < y - 18 * scale and len(line.text) <= 65
                    and avatar_present(image, line, timestamp.left, scale)]
         if not authors:
-            continue
+            left = max(feed_left, round(timestamp.left - 18 * scale))
+            top = int(start)
+            right = min(width, round(left + 330 * scale))
+            bottom = round(y - 17 * scale)
+            if bottom > top:
+                local = ocr.lines(image.crop((left, top, right, bottom)), enlarge=1.8)
+                for line in local:
+                    line = replace(line, left=line.left + left, right=line.right + left,
+                                   top=line.top + top, bottom=line.bottom + top)
+                    if len(line.text) <= 65 and avatar_present(image, line, timestamp.left, scale):
+                        authors.append(line)
         if len(authors) != 1:
             continue
+        lower = y + round(11 * scale)
         author = authors[0]
         first = round(author.top)
         anchor = round(timestamp.left)
@@ -240,8 +351,8 @@ def scan(frame, ocr):
         identity = card_left, card_top, min(x - round(8 * scale), width), card_top + core_height
         crop = card_left, card_top, min(width, x + round(17 * scale)), min(height, y + round(12 * scale))
         candidates.append(MomentCard(image_key(image, identity), author.text, near_time(timestamp.text),
-                                     "\n".join(body_lines), (x, y), crop, identity))
-        lower = y + round(11 * scale)
+                                     "\n".join(body_lines), (x, y), crop, identity,
+                                     (round(author.left), first, round(author.right), round(author.bottom))))
     counts = Counter(card.key for card in candidates)
     return [card for card in candidates if counts[card.key] == 1]
 
@@ -334,7 +445,7 @@ def has_like_glyph(part):
 def menu_references(action):
     folder = Path(__file__).resolve().parents[1] / "assets"
     references = []
-    for suffix in ("", "-125"):
+    for suffix in (("", "-125", "-small") if action == "like" else ("", "-125")):
         with Image.open(folder / f"menu-{action}{suffix}.png") as image:
             references.append(image.convert("L"))
     return references
@@ -401,19 +512,38 @@ def matches_under_menu(frame, card, original):
     if same_card(frame, card):
         return True
     menu = popup_bounds(frame, card)
-    if not menu or not same_card(original, card):
+    if not same_card(original, card):
         return False
-    # A taller menu can obscure the bottom-right corner of the identity crop.
-    # Compare every remaining pixel to the pre-click frame.
     a, b, c, d = card.identity_crop
-    mx, my, _, _ = menu
-    pad = round(4 * frame.scale)
-    if my <= b or mx <= a:
-        return False
-    regions = [(a, b, c, min(d, my - pad)), (a, b, min(c, mx - pad), d)]
-    for box in regions:
-        if box[2] <= box[0] or box[3] <= box[1] or frame.image.crop(box) != original.image.crop(box):
+    regions = [(a, b, c, d)]
+    if menu:
+        mx, my, _, _ = menu
+        pad = round(4 * frame.scale)
+        if my <= b or mx <= a:
             return False
+        regions = [(a, b, c, min(d, my - pad)), (a, b, min(c, mx - pad), d)]
+    for box in regions:
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return False
+        before = original.image.crop(box)
+        after = frame.image.crop(box)
+        change = ImageChops.difference(before, after).getbbox()
+        if change is None:
+            continue
+        # The Windows pointer highlight can be baked into a capture. Ignore
+        # one small patch in an otherwise blank margin below the author.
+        x1, y1, x2, y2 = change
+        if y1 < 40 * frame.scale or max(x2-x1, y2-y1) > 135 * frame.scale:
+            return False
+        patches = (before.crop(change), after.crop(change))
+        if any(all(lo >= 235 and hi-lo <= 3 for lo, hi in patch.getextrema()) for patch in patches):
+            continue
+        # A fading highlight can occur in both captures on this desktop.
+        # Only accept a small change on two bright, predominantly empty patches.
+        for patch in patches:
+            gray = patch.convert("L")
+            if ImageStat.Stat(gray).mean[0] < 228 or sum(gray.histogram()[:150]) > patch.width * patch.height * .04:
+                return False
     return True
 
 
@@ -463,6 +593,32 @@ def body_thumbnail(image, width, height, scale):
     return body.convert("L").resize((64, 48), Image.Resampling.LANCZOS)
 
 
+def nickname_image(frame, card):
+    if not card.name_box:
+        return None
+    x, top, _, bottom = card.name_box
+    pad = round(3 * frame.scale)
+    # Read the rendered name across the row even when OCR dropped a suffix.
+    strip = frame.image.crop((max(0, x-pad), max(0, top-pad), frame.image.width, bottom+pad))
+    mask = Image.new("L", strip.size)
+    mask.putdata([255 if blue-red >= 15 and blue >= green and red < 170 else 0
+                  for red, green, blue in strip.get_flattened_data()])
+    box = mask.getbbox()
+    if not box or sum(mask.histogram()[1:]) < 12:
+        return None
+    glyphs = mask.crop(box)
+    return glyphs.resize((max(1, round(glyphs.width * 18 / glyphs.height)), 18), Image.Resampling.BILINEAR)
+
+
+def same_nickname_image(first, second):
+    if first is None or second is None or abs(first.width - second.width) > max(2, first.width * .04):
+        return False
+    aligned = second.resize(first.size, Image.Resampling.BILINEAR)
+    intersection = ImageStat.Stat(ImageChops.darker(first, aligned)).sum[0]
+    union = ImageStat.Stat(ImageChops.lighter(first, aligned)).sum[0]
+    return union > 0 and intersection / union >= .88
+
+
 def similar_thumbnails(left, right):
     if left is None or right is None:
         return False
@@ -505,20 +661,41 @@ def checkpoint_text_matches(saved, candidate):
     return min(len(a), len(b)) >= 8 and len(a & b) / len(a | b) >= .58
 
 
-def make_checkpoint(card, appearance):
+def checkpoint_avatar(card, appearance):
+    if not card.name_box:
+        return None
+    x = card.name_box[0] - card.crop[0]
+    y = card.name_box[1] - card.crop[1]
+    scale = appearance.scale
+    box = (x - round(42 * scale), y, x - round(20 * scale), y + round(20 * scale))
+    if box[0] < 0 or box[1] < 0 or box[3] > appearance.image.height:
+        return None
+    return appearance.image.crop(box).convert("RGB").resize((12, 12), Image.Resampling.BOX)
+
+
+def make_checkpoint(card, appearance, observed_at=None):
     thumb = appearance_thumbnail(appearance)
+    avatar = checkpoint_avatar(card, appearance)
     author = hashlib.sha256(author_identity(appearance.author).encode()).hexdigest()
     return LikeCheckpoint(card.key, author, checkpoint_text_signature(appearance.text),
-                          thumb.tobytes().hex() if thumb else "")
+                          thumb.tobytes().hex() if thumb else "", avatar.tobytes().hex() if avatar else "",
+                          *post_time_range(card.display_time, int(time.time()) if observed_at is None else observed_at))
 
 
 def matches_checkpoint(checkpoint, card, appearance):
     if checkpoint.key == card.key:
         return True
     author = hashlib.sha256(author_identity(appearance.author).encode()).hexdigest()
-    if (not checkpoint.thumbnail or author != checkpoint.author
-            or not checkpoint_text_matches(checkpoint.text_signature, checkpoint_text_signature(appearance.text))):
+    same_text = checkpoint_text_matches(checkpoint.text_signature, checkpoint_text_signature(appearance.text))
+    if not checkpoint.thumbnail or not same_text:
         return False
+    if author != checkpoint.author:
+        avatar = checkpoint_avatar(card, appearance)
+        if not checkpoint.avatar or avatar is None or max(ImageStat.Stat(avatar).stddev) < 10:
+            return False
+        saved_avatar = Image.frombytes("RGB", (12, 12), bytes.fromhex(checkpoint.avatar))
+        if max(ImageStat.Stat(ImageChops.difference(saved_avatar, avatar)).mean) > 8:
+            return False
     saved = Image.frombytes("L", (64, 48), bytes.fromhex(checkpoint.thumbnail))
     return similar_thumbnails(saved, appearance_thumbnail(appearance))
 
@@ -539,9 +716,9 @@ def poll_menu(screen, frame, card, ocr, stopped, wait, *, original, verify=False
     return "", None, frame
 
 
-def click_like(screen, frame, card, ocr, stopped, wait=time.sleep):
+def attempt_like(screen, frame, card, ocr, stopped, wait, *, allow_press):
     initial = screen.capture(frame.binding)
-    if not same_card(initial, card):
+    if not matches_under_menu(initial, card, frame):
         return LikeAttempt("review", initial)
     state, point = menu_state(initial, card, ocr)
     if not state:
@@ -552,6 +729,8 @@ def click_like(screen, frame, card, ocr, stopped, wait=time.sleep):
         return LikeAttempt("already", initial)
     if state != "ready" or not matches_under_menu(initial, card, frame):
         return LikeAttempt("review", initial)
+    if not allow_press:
+        return LikeAttempt("ready", initial)
     latest = screen.capture(frame.binding)
     target_menu = popup_bounds(initial, card)
     if not matches_under_menu(latest, card, frame):
@@ -566,8 +745,47 @@ def click_like(screen, frame, card, ocr, stopped, wait=time.sleep):
     try:
         state, _, checked = poll_menu(screen, latest, card, ocr, stopped, wait, original=frame, verify=True)
     except ConnectionChanged:
-        return LikeAttempt("review", latest, pressed=True)
-    return LikeAttempt("liked" if state == "already" else "review", checked, pressed=True)
+        return LikeAttempt("review", latest, presses=1)
+    return LikeAttempt("liked" if state == "already" else "review", checked, presses=1)
+
+
+def click_like(screen, frame, card, ocr, stopped, wait=time.sleep, *, remaining=2):
+    first = attempt_like(screen, frame, card, ocr, stopped, wait, allow_press=remaining > 0)
+    if first.state != "review" or stopped():
+        return first
+    try:
+        # Let the previous action settle, then open a fresh menu on the same post.
+        wait(.40)
+        if stopped():
+            return first
+        current = screen.capture(frame.binding)
+        target = card
+        if not matches_under_menu(current, card, frame):
+            if popup_open(current, card):
+                return first
+            target = locate(current, card, ocr)
+            if target is None:
+                return first
+        if popup_open(current, target):
+            state, _ = menu_state(current, target, ocr)
+            if state == "already":
+                return LikeAttempt("liked" if first.pressed else "already", current, first.presses, target)
+            close_popup(screen, current, target, stopped, wait)
+            current = screen.capture(frame.binding)
+            if popup_open(current, target) or not same_card(current, target):
+                return first
+        if stopped():
+            return first
+        second = attempt_like(screen, current, target, ocr, stopped, wait,
+                              allow_press=first.presses < remaining)
+    except ConnectionChanged:
+        if first.pressed:
+            return first
+        raise
+    state = "liked" if first.pressed and second.state == "already" else second.state
+    if first.pressed and state == "ready":
+        state = "review"
+    return LikeAttempt(state, second.frame, first.presses + second.presses, target)
 
 
 def close_popup(screen, checked, card, stopped, wait):
@@ -632,8 +850,66 @@ def advance_feed(screen, frame, candidates, pixels_per_notch, stopped, wait):
         previous = sample
     distance = scroll_distance(before, sample) if settled else 0
     if distance:
+        # Require the entire overlapping feed strip to agree before carrying an author forward.
+        overlap_height = before.height - distance
+        old = before.crop((0, distance, before.width, before.height))
+        new = sample.crop((0, 0, sample.width, overlap_height))
+        if overlap_height < round(48 * frame.scale) or ImageStat.Stat(ImageChops.difference(old, new)).mean[0] > 3:
+            distance = 0
+    if distance:
         pixels_per_notch = max(1, distance / notches)
-    return current, pixels_per_notch, changed
+    return current, pixels_per_notch, changed, distance
+
+
+def extend_history(previous, frame, distance):
+    """Keep only rows that have scrolled above the readable feed viewport."""
+    top = round(100 * frame.scale)
+    if distance <= 0 or top + distance > frame.image.height:
+        return None
+    width = frame.image.width
+    strip = frame.image.crop((0, top, width, top + distance))
+    if previous is None:
+        return strip
+    # Bound memory for extremely long or unrecognizable feeds.
+    keep = min(previous.height, max(0, min(4800, 12_000_000 // width) - distance))
+    history = Image.new("RGB", (width, keep + distance))
+    history.paste(previous.crop((0, previous.height - keep, width, previous.height)))
+    history.paste(strip, (0, keep))
+    return history
+
+
+def scan_with_history(frame, ocr, history):
+    rows = []
+    visible = scan(frame, ocr, menu_rows=rows)
+    entries = [(card, frame, card) for card in visible]
+    first_author_top = min((card.crop[1] for card in visible), default=frame.image.height)
+    missing = {point for point in rows if point[1] < first_author_top}
+    if history is None or not missing:
+        return entries
+    # Reconstruct the scrolled feed but retain the current window header for page validation.
+    width, height = frame.image.size
+    top = round(100 * frame.scale)
+    dy = history.height
+    joined = Image.new("RGB", (width, height + dy))
+    joined.paste(frame.image.crop((0, 0, width, top)))
+    joined.paste(history, (0, top))
+    joined.paste(frame.image.crop((0, top, width, height)), (0, top + dy))
+    full = Frame(frame.binding, joined)
+    for card in scan(full, ocr):
+        x, y = card.menu
+        menu = x, y - dy
+        if menu not in missing or card.crop[1] >= top + dy:
+            continue
+        left = card.crop[0]
+        right = x - round(290 * frame.scale)
+        guard = left, top, right, menu[1] + round(8 * frame.scale)
+        if right - left < round(110 * frame.scale) or guard[3] - top < round(24 * frame.scale):
+            continue
+        # Click against current-window pixels, archive and deduplicate the full post.
+        crop = (card.crop[0], top, card.crop[2], card.crop[3] - dy)
+        live = replace(card, key=image_key(frame.image, guard), menu=menu, identity_crop=guard, crop=crop)
+        entries.append((live, full, card))
+    return sorted(entries, key=lambda entry: entry[0].menu[1])
 
 
 def save_screenshot(parent, image, card):
@@ -701,7 +977,7 @@ def run_batch(archive, account, screen, preview, selected, ocr, stopped, wait=ti
         outcomes.append((original.key, original.author, state, message))
         if index + 1 < len(selected):
             try:
-                close_popup(screen, result.frame, card, stopped, wait)
+                close_popup(screen, result.frame, result.relocated or card, stopped, wait)
             except ConnectionChanged as error:
                 note = f"截图已归档，{error}"
                 break
@@ -709,19 +985,78 @@ def run_batch(archive, account, screen, preview, selected, ocr, stopped, wait=ti
     return outcomes
 
 
+def find_stop_range(screen, frame, history, ocr, checkpoint, stopped, wait):
+    """Discover posts above the saved boundary without sending any clicks."""
+    allowed = {}
+    first = None
+    binding = frame.binding
+    pixels_per_notch = 100 * frame.scale
+    unchanged = 0
+    for page in range(MAX_STOP_SCROLLS + 1):
+        if stopped():
+            raise ConnectionChanged("已暂停")
+        entries = scan_with_history(frame, ocr, history)
+        exact = any(card.key == checkpoint.key for _, _, card in entries)
+        first_visible = False
+        for _, source, card in entries:
+            picture = PostAppearance.from_card(source, card)
+            if card.key == checkpoint.key or (not exact and matches_checkpoint(checkpoint, card, picture)):
+                if not allowed or first_visible:
+                    return allowed, frame, history
+                # Return to the first eligible card. Clicks stay disabled until it is visible.
+                still = 0
+                for _ in range(4 * (page + 1)):
+                    if stopped():
+                        raise ConnectionChanged("已暂停")
+                    screen.scroll_up(binding, scroll_point(frame), stopped, notches=2)
+                    wait(.25)
+                    previous = frame
+                    frame = screen.capture(binding)
+                    if any(matches_checkpoint(first, item, PostAppearance.from_card(frame, item))
+                           for item in scan(frame, ocr)):
+                        return allowed, frame, None
+                    still = still + 1 if feed_sample(previous) == feed_sample(frame) else 0
+                    if still >= 2:
+                        break
+                raise ConnectionChanged("已找到上次停点，但未能返回本次起点，本次未点赞")
+            if card.key not in allowed:
+                allowed[card.key] = make_checkpoint(card, picture)
+            if first is None:
+                first = allowed[card.key]
+            if matches_checkpoint(first, card, picture):
+                first_visible = True
+        if page == MAX_STOP_SCROLLS:
+            break
+        current, pixels_per_notch, moved, distance = advance_feed(
+            screen, frame, [live for live, _, _ in entries], pixels_per_notch, stopped, wait)
+        if moved:
+            history = extend_history(history, frame, distance)
+        unchanged = 0 if moved else unchanged + 1
+        if unchanged >= 2:
+            break
+        frame = current
+    raise ConnectionChanged("附近未找到上次点赞位置，已停止。请从朋友圈顶部开始")
+
+
 def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one_per_author=False,
-                   stop_at=None, wait=time.sleep):
+                   stop_at=None, rebuild_stop=False, stop_on_already=False, wait=time.sleep):
     if not 1 <= limit <= MAX_CONTINUOUS_LIKES:
         raise ValueError(f"单次点赞上限应为 1 到 {MAX_CONTINUOUS_LIKES} 条")
+    if rebuild_stop:
+        stop_at = None
+        limit = 1
     outcomes = []
     seen = set()
     recent = deque(maxlen=16)
     liked_authors = set()
+    liked_name_images = []
     presses, archived, unchanged = 0, 0, 0
     skipped_authors = 0
+    extra_presses = 0
     archive_error = ""
     reason = "已达到点赞上限"
     last_checkpoint = None
+    newly_liked = []
     reached_stop = False
     def save(frame, card, state):
         nonlocal archived, archive_error
@@ -736,7 +1071,10 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
     try:
         binding = screen.wait_for_foreground(None, stopped)
         next_frame = None
+        history = None
         pixels_per_notch = None
+        allowed = None
+        unreadable = 0
         while presses < limit:
             if stopped():
                 reason = "已暂停"
@@ -746,27 +1084,54 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
             if pixels_per_notch is None:
                 pixels_per_notch = 100 * frame.scale
             card = appearance = None
-            candidates = scan(frame, ocr)
-            exact_stop = stop_at is not None and any(candidate.key == stop_at.key for candidate in candidates)
-            for candidate in candidates:
-                if stop_at is not None and candidate.key == stop_at.key:
+            observed_at = int(time.time())
+            entries = scan_with_history(frame, ocr, history)
+            candidates = [entry[0] for entry in entries]
+            unreadable = 0 if entries else unreadable + 1
+            if unreadable > MAX_UNREADABLE_SCROLLS:
+                reason = "连续下滑仍未读到完整动态。请拉高微信窗口，让昵称、时间和「··」同时可见"
+                break
+            exact_stop = stop_at is not None and any(candidate.key == stop_at.key for _, _, candidate in entries)
+            for live, source, candidate in entries:
+                picture = PostAppearance.from_card(source, candidate)
+                if stop_at is not None and (candidate.key == stop_at.key or
+                                            (not exact_stop and matches_checkpoint(stop_at, candidate, picture))):
+                    if last_checkpoint is None and not stop_at.posted_before:
+                        last_checkpoint = make_checkpoint(candidate, picture, observed_at)
                     reached_stop = True
                     break
                 if candidate.key in seen:
                     continue
-                picture = PostAppearance(candidate.author, candidate.display_time, candidate.text,
-                                         frame.image.crop(candidate.crop), frame.scale)
-                if stop_at is not None and not exact_stop and matches_checkpoint(stop_at, candidate, picture):
-                    reached_stop = True
-                    break
-                if any(match_position(frame, original, candidate) or same_appearance(old_picture, picture)
+                if any(match_position(source, original, candidate) or same_appearance(old_picture, picture)
                        for original, old_picture in recent):
                     seen.add(candidate.key)
                     continue
-                if one_per_author and author_identity(candidate.author) in liked_authors:
+                if stop_at is not None and allowed is None:
+                    earliest, latest = post_time_range(candidate.display_time, observed_at)
+                    if latest and stop_at.posted_after and latest < stop_at.posted_after:
+                        raise ConnectionChanged("已到比上次停点更早的动态，已停止点赞")
+                    if not (stop_at.posted_before and earliest > stop_at.posted_before):
+                        allowed, next_frame, history = find_stop_range(screen, frame, history, ocr, stop_at, stopped, wait)
+                        break
+                if allowed is not None:
+                    if candidate.key in allowed:
+                        del allowed[candidate.key]
+                    else:
+                        matches = [key for key, mark in allowed.items() if matches_checkpoint(mark, candidate, picture)]
+                        if not matches:
+                            raise ConnectionChanged("画面与已核对的停点范围不一致，已停止继续点赞")
+                        # Overlapping preview frames can hold multiple crops of this same post.
+                        for key in matches:
+                            del allowed[key]
+                signature = nickname_image(source, candidate) if one_per_author else None
+                author_at_limit = one_per_author and (author_identity(candidate.author) in liked_authors or
+                                      any(same_nickname_image(old, signature) for old in liked_name_images))
+                if author_at_limit:
+                    liked_authors.add(author_identity(candidate.author))
+                if author_at_limit and not stop_on_already:
                     seen.add(candidate.key)
                     recent.append((candidate, picture))
-                    save(frame, candidate, "archived")
+                    save(source, candidate, "archived")
                     skipped_authors += 1
                     continue
                 card, appearance = candidate, picture
@@ -774,9 +1139,16 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
             if reached_stop:
                 reason = "已到上次点赞位置"
                 break
+            if next_frame is not None:
+                continue
             if card is None:
-                next_frame, pixels_per_notch, moved = advance_feed(
+                if rebuild_stop:
+                    reason = "本屏没有完整动态，请让一条动态的昵称和操作菜单同时可见，再重建停点"
+                    break
+                next_frame, pixels_per_notch, moved, distance = advance_feed(
                     screen, frame, candidates, pixels_per_notch, stopped, wait)
+                if moved:
+                    history = extend_history(history, frame, distance)
                 unchanged = 0 if moved else unchanged + 1
                 if unchanged >= 2:
                     reason = "朋友圈画面没有继续向下移动"
@@ -784,20 +1156,42 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
                 continue
 
             unchanged = 0
+            if rebuild_stop and not post_time_range(card.display_time, observed_at)[1]:
+                reason = "无法确认首条动态的发布时间，已保留原停点"
+                break
             seen.add(card.key)
             recent.append((card, appearance))
-            result = click_like(screen, frame, card, ocr, stopped, wait)
-            presses += int(result.pressed)
-            if result.pressed and one_per_author:
+            remaining = 1 if one_per_author else limit - presses
+            result = click_like(screen, frame, live, ocr, stopped, wait, remaining=0 if author_at_limit else remaining)
+            presses += result.presses
+            extra_presses += max(0, result.presses - 1)
+            if result.state == "ready" and author_at_limit:
+                skipped_authors += 1
+                save(source, card, "archived")
+                close_popup(screen, result.frame, result.relocated or live, stopped, wait)
+                continue
+            if stop_on_already and result.state == "already" and any(
+                    matches_checkpoint(mark, card, appearance) for mark in newly_liked):
+                close_popup(screen, result.frame, result.relocated or live, stopped, wait)
+                continue
+            if one_per_author and (result.pressed or result.state == "already"):
+                if signature is not None:
+                    liked_name_images.append(signature)
                 liked_authors.add(author_identity(card.author))
-            if result.state == "liked":
-                last_checkpoint = make_checkpoint(card, appearance)
+            if result.state == "liked" or (rebuild_stop and result.state == "already"):
+                last_checkpoint = make_checkpoint(card, appearance, observed_at)
+                if stop_on_already:
+                    newly_liked.append(last_checkpoint)
             outcomes.append((card.author, result.state))
-            save(frame, card, result.state)
-            if presses < limit:
-                close_popup(screen, result.frame, card, stopped, wait)
+            save(source, card, result.state)
+            if presses < limit or rebuild_stop:
+                close_popup(screen, result.frame, result.relocated or live, stopped, wait)
+            if stop_on_already and result.state in ("already", "review"):
+                reason = "遇到第一条原已赞动态，已停止" if result.state == "already" else "复核后仍无法确认点赞状态，已暂停"
+                break
+            if rebuild_stop:
+                reason = "已用本屏首条完整动态重建停点" if last_checkpoint else "未能确认本条已赞，已保留原停点"
+                break
     except ConnectionChanged as error:
         reason = str(error)
-    if stop_at is not None and not reached_stop:
-        reason += " · 本次未识别到上次停点"
-    return ContinuousLikes(outcomes, reason, presses, archived, archive_error, last_checkpoint, skipped_authors)
+    return ContinuousLikes(outcomes, reason, presses, archived, archive_error, last_checkpoint, skipped_authors, extra_presses)

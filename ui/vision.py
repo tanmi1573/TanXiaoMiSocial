@@ -11,7 +11,7 @@ from PySide6.QtCore import QPoint, QRect, QSettings, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QPlainTextEdit, QSizePolicy, QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QListWidget, QMessageBox, QPlainTextEdit, QSizePolicy, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 from services.visual_chat import (
@@ -96,11 +96,15 @@ class VisualMomentsPage(VisualTaskPage):
         self.like_mode.setCurrentIndex(int(app.settings.value("visual_one_per_author", False, type=bool)))
         self.like_mode.currentIndexChanged.connect(
             lambda _: app.settings.setValue("visual_one_per_author", bool(self.like_mode.currentData())))
-        self.stop_at_last = QCheckBox("到上次点赞位置停止")
-        self.stop_at_last.setChecked(app.settings.value("visual_stop_at_last", False, type=bool))
-        self.stop_at_last.toggled.connect(lambda checked: app.settings.setValue("visual_stop_at_last", checked))
+        self.stop_mode = QComboBox()
+        self.stop_mode.addItem("遇到第一条已赞动态即停止", "already")
+        self.stop_mode.addItem("到上次点赞位置停止", "checkpoint")
+        self.stop_mode.addItem("跳过已赞，继续点赞", "continue")
+        self.stop_mode.setCurrentIndex(max(0, self.stop_mode.findData(app.settings.value("visual_stop_mode", "already"))))
+        self.stop_mode.currentIndexChanged.connect(
+            lambda _: app.settings.setValue("visual_stop_mode", self.stop_mode.currentData()))
         rules.addLayout(actions(label("点赞方式"), self.like_mode, label("本次上限"), self.like_limit))
-        rules.addLayout(actions(self.stop_at_last, self.archive_also))
+        rules.addLayout(actions(label("停止方式"), self.stop_mode, self.archive_also))
         rules.addLayout(actions(button("连续下滑点赞", self.like_continuously, True), button("暂停", self.pause),
                                 button("最大化微信并预览", lambda: self.preview(maximize=True))))
         archive_tools = card(layout)
@@ -217,6 +221,22 @@ class VisualMomentsPage(VisualTaskPage):
             self.status.setText(f"已归档所选动态 · 新增 {count} 条")
         self.app.submit("正在归档朋友圈截图", work, done)
 
+    def choose_checkpoint_action(self, legacy):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("选择本次停点")
+        dialog.setText("上次点赞记录缺少发布时间。" if legacy else "此账号保存的停点无法读取。")
+        dialog.setInformativeText("重建时只检查当前屏第一条完整动态，未赞时最多点一次，已赞时直接记录。确认成功后替换此账号的旧停点。")
+        rebuild = dialog.addButton("用本屏首条重建", QMessageBox.ButtonRole.AcceptRole)
+        locate = dialog.addButton("查找原停点", QMessageBox.ButtonRole.ActionRole) if legacy else None
+        dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(rebuild)
+        dialog.exec()
+        if dialog.clickedButton() == rebuild:
+            return "rebuild"
+        if locate is not None and dialog.clickedButton() == locate:
+            return "locate"
+        return "cancel"
+
     def like_continuously(self):
         if self.app.busy:
             self.app.statusBar().showMessage("已有任务运行中")
@@ -227,30 +247,41 @@ class VisualMomentsPage(VisualTaskPage):
         one_per_author = bool(self.like_mode.currentData())
         scope = hashlib.sha256(account.casefold().encode()).hexdigest()
         checkpoint_key = "visual_like_checkpoints/" + scope
-        stop_requested = self.stop_at_last.isChecked()
+        stop_requested = self.stop_mode.currentData() == "checkpoint"
+        stop_on_already = self.stop_mode.currentData() == "already"
         checkpoint = None
+        rebuild_stop = False
         if stop_requested:
             self.app.settings.sync()
             checkpoint = LikeCheckpoint.load(self.app.settings.value(checkpoint_key))
+            if self.app.settings.contains(checkpoint_key) and (checkpoint is None or not checkpoint.posted_before):
+                action = self.choose_checkpoint_action(checkpoint is not None)
+                if action == "cancel":
+                    return
+                rebuild_stop = action == "rebuild"
         detail = (f"助手会在当前朋友圈自动向下浏览，给能确认目标的未赞动态点赞。\n"
                   f"本次最多点击 {limit} 次「赞」。保持微信在前台，可从托盘暂停。")
         if one_per_author:
-            detail += "\n本次每个显示名最多点一个新赞。"
+            detail += "\n本次每位作者最多点一次。"
+        if stop_on_already:
+            detail += "\n从当前位置开始，遇到本轮开始前已经赞过的动态就停止。菜单复核后仍看不清也会暂停。"
         if checkpoint:
-            detail += "\n识别到上次确认点赞的动态时停止。"
+            detail += "\n请从朋友圈顶部开始。时间明确晚于停点的动态会直接点赞；时间相近或旧停点缺少时间时，最多再下滑 8 次核对。遇到停点或更早的动态即停止。"
+            if not checkpoint.posted_before:
+                detail += "\n当前为旧版停点，首次找到后会自动补记时间。"
         elif stop_requested:
             detail += "\n当前还没有上次停点。本次按设定上限运行，并记录最后一个确认的新赞。"
         if archive is not None:
             account = account or "本机默认归档"
             detail += f"\n\n同时保存到归档账号　{account}"
-        if not self.app.confirm("确认开始连续点赞", detail):
+        if not rebuild_stop and not self.app.confirm("确认开始连续点赞", detail):
             return
         settings_path = self.app.settings.fileName()
 
         def work():
             result = run_continuous(WeChatScreen(), WindowsOCR(), limit, self.stopped.is_set,
                                     archive=archive, account=account, one_per_author=one_per_author,
-                                    stop_at=checkpoint)
+                                    stop_at=checkpoint, rebuild_stop=rebuild_stop, stop_on_already=stop_on_already)
             saved = True
             if result.checkpoint:
                 settings = QSettings(settings_path, QSettings.Format.IniFormat)
@@ -266,9 +297,11 @@ class VisualMomentsPage(VisualTaskPage):
             counts = Counter(state for _, state in result.outcomes)
             summary = [f"已确认点赞 {counts['liked']} 条"]
             if counts["already"]:
-                summary.append(f"已赞跳过 {counts['already']} 条")
+                summary.append(f"原已赞 {counts['already']} 条")
             if counts["review"]:
                 summary.append(f"待复核 {counts['review']} 条")
+            if result.extra_presses:
+                summary.append(f"复核后补点 {result.extra_presses} 次")
             if result.skipped_authors:
                 summary.append(f"每人限额跳过 {result.skipped_authors} 条")
             if archive is not None:
@@ -277,12 +310,13 @@ class VisualMomentsPage(VisualTaskPage):
                 summary.append(f"归档错误：{result.archive_error}")
             if not saved:
                 summary.append("本次停点未保存")
+            elif stop_requested and checkpoint is None and result.checkpoint is None:
+                summary.append("本次没有确认的新赞，尚未建立停点")
             self.status.setText(" · ".join([*summary, result.reason]))
-            if result.outcomes:
-                rows = [f"{author} · {STATUS[state]}" for author, state in result.outcomes]
-                self.app.text_dialog("连续点赞结果", "\n".join([self.status.text(), "", *rows]))
+            rows = [f"{author} · {STATUS[state]}" for author, state in result.outcomes]
+            self.app.text_dialog("连续点赞结果", "\n".join([self.status.text(), *rows]))
 
-        self.at_wechat("准备连续下滑点赞", work, done, wait_in_worker=True)
+        self.at_wechat("准备从本屏重建停点" if rebuild_stop else "准备连续下滑点赞", work, done, wait_in_worker=True)
 
     def like(self):
         selection = self.selection()

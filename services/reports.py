@@ -1,5 +1,6 @@
 import html
 import json
+import os
 import re
 from collections import Counter
 from datetime import datetime
@@ -7,6 +8,7 @@ from itertools import groupby
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from storage import BEIJING, show_time
@@ -175,6 +177,59 @@ class Ollama:
         if not isinstance(result, dict) or any(not isinstance(result.get(k), list) for k in ENTRY_FIELDS):
             raise RuntimeError("Ollama 返回的摘要缺少主题、决定或待办")
         return result
+
+
+# Base URL, default model, and environment variable for each compatible endpoint.
+API_PROVIDERS = {
+    "DeepSeek": ("https://api.deepseek.com", "deepseek-flash", "DEEPSEEK_API_KEY"),
+    "千问": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "DASHSCOPE_API_KEY"),
+    "OpenAI": ("https://api.openai.com/v1", "gpt-4.1-mini", "OPENAI_API_KEY"),
+    "自定义": ("", "", "SUMMARY_API_KEY"),
+}
+
+
+class ApiSummary:
+    def __init__(self, provider, model, base_url="", key=""):
+        base, default_model, env_name = API_PROVIDERS[provider]
+        self.provider = provider
+        self.model = model.strip() or default_model
+        address = (base_url.strip() if provider == "自定义" else base).rstrip("/")
+        parts = urlsplit(address)
+        local = parts.hostname in {"127.0.0.1", "::1", "localhost"}
+        if (not parts.hostname or parts.username or parts.password or parts.query or parts.fragment
+                or not (parts.scheme == "https" or local and parts.scheme == "http")):
+            raise ValueError("请输入 HTTPS 接口地址，本机服务也支持 HTTP")
+        if not self.model:
+            raise ValueError("请填写服务商提供的模型名称")
+        self.url = address if address.endswith("/chat/completions") else address + "/chat/completions"
+        self.key = key.strip() or os.getenv(env_name, "").strip()
+        if not self.key and not (provider == "自定义" and local):
+            raise ValueError(f"请填写 {provider} API Key，或设置环境变量 {env_name}")
+
+    def complete(self, records):
+        payload = {"model": self.model, "stream": False, "messages": [
+            {"role": "system", "content": PROMPT + "只返回符合以下结构的 JSON 对象：" + json.dumps(SCHEMA, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(records, ensure_ascii=False)}]}
+        headers = {"Content-Type": "application/json"}
+        if self.key:
+            headers["Authorization"] = "Bearer " + self.key
+        request = Request(self.url, json.dumps(payload).encode(), headers, method="POST")
+        try:
+            with build_opener(NoRedirect()).open(request, timeout=180) as response:
+                body = json.load(response)["choices"][0]["message"]["content"].strip()
+            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", body, flags=re.S | re.I)
+            result = json.loads(fenced[1] if fenced else body)
+            if not isinstance(result, dict) or not all(isinstance(result.get(k), list) for k in ENTRY_FIELDS):
+                raise ValueError()
+            return result
+        except HTTPError as error:
+            hint = {401: "请检查密钥", 403: "请检查模型权限", 404: "请检查接口地址与模型名",
+                    429: "用量或频率已达限制"}.get(error.code, "请检查服务商配置")
+            raise RuntimeError(f"{self.provider} 返回 HTTP {error.code}，{hint}") from error
+        except (URLError, TimeoutError, OSError) as error:
+            raise RuntimeError(f"无法连接 {self.provider}，请检查网络和接口地址") from error
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+            raise RuntimeError(f"{self.provider} 未返回预期的结构化摘要") from error
 
 
 def chunks(records):

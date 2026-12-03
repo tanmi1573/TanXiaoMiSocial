@@ -199,8 +199,10 @@ class WeChatScreen:
 
         previous = self.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
         try:
-            if stopped() or self.binding() != binding:
-                raise ConnectionChanged("已暂停，或前台微信窗口发生变化")
+            if stopped():
+                raise ConnectionChanged("本次操作已暂停")
+            if self.binding() != binding:
+                raise ConnectionChanged("前台微信窗口的位置、缩放或进程发生变化，已停止")
             left, top, right, bottom = binding.bounds
             x, y = left + point[0], top + point[1]
             if not (left <= x < right and top <= y < bottom):

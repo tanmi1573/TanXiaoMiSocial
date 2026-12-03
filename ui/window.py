@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from branding import APP_NAME, APP_SLUG
-from services.reports import record_text
+from services.reports import API_PROVIDERS, ApiSummary, Ollama, record_text
 from sources.files import preview_file
 from storage import Archive, Record, data_dir, timestamp
 from ui.archive import ArchivePage, FriendPage
@@ -155,20 +155,59 @@ class Window(QMainWindow):
         page = QWidget()
         container = QVBoxLayout(page)
         container.setContentsMargins(20, 20, 20, 20)
-        container.addWidget(label("本地摘要", "section"))
-        self.model = QLineEdit(str(self.settings.value("ollama_model", "")))
-        self.model.setPlaceholderText("填写 ollama list 显示的模型名")
-        self.model.setMaximumWidth(380)
-        self.model.textChanged.connect(lambda text: self.settings.setValue("ollama_model", text))
+        container.addWidget(label("AI 摘要设置", "section"))
         form = QFormLayout()
-        form.addRow("Ollama 模型", self.model)
+        self.provider = QComboBox()
+        self.provider.addItems(["Ollama", *API_PROVIDERS])
+        self.provider.setCurrentText(str(self.settings.value("summary_provider", "Ollama")))
+        self.model = QLineEdit()
+        self.endpoint = QLineEdit()
+        self.endpoint.setPlaceholderText("https://服务地址/v1")
+        self.api_key = QLineEdit()
+        self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("摘要服务", self.provider)
+        form.addRow("模型名称", self.model)
+        form.addRow("接口地址", self.endpoint)
+        form.addRow("API Key", self.api_key)
         container.addLayout(form)
-        container.addWidget(label("摘要通过 http://127.0.0.1:11434 调用本机 Ollama。"))
+        self.session_keys = {}
+        def select_provider(name):
+            remote = name in API_PROVIDERS
+            base, default, env = API_PROVIDERS.get(name, ("", "", ""))
+            self.settings.setValue("summary_provider", name)
+            self.model.setText(str(self.settings.value(self.model_setting(), default)))
+            self.model.setPlaceholderText("模型 ID" if remote else "ollama list 显示的名称")
+            self.endpoint.setText(str(self.settings.value("summary_custom_url", "")) if name == "自定义" else base)
+            self.endpoint.setReadOnly(name != "自定义")
+            form.setRowVisible(self.endpoint, remote)
+            form.setRowVisible(self.api_key, remote)
+            self.api_key.setText(self.session_keys.get(name, ""))
+            self.api_key.setPlaceholderText(f"本次运行有效，也可设置 {env}")
+        def edit_endpoint(value):
+            self.settings.setValue("summary_custom_url", value)
+            self.session_keys.pop("自定义", None)
+            self.api_key.clear()
+        self.provider.currentTextChanged.connect(select_provider)
+        self.model.textEdited.connect(lambda v: self.settings.setValue(self.model_setting(), v))
+        self.endpoint.textEdited.connect(edit_endpoint)
+        self.api_key.textEdited.connect(lambda v: self.session_keys.update({self.provider.currentText(): v}))
+        select_provider(self.provider.currentText())
+        container.addWidget(label("本地 Ollama 在本机生成摘要。选择 API 服务后，生成摘要会发送筛选记录的正文、作者、时间和会话名。"))
         container.addLayout(actions(button("停止生成报告", self.cancel_report.set)))
         container.addWidget(label("数据文件", "section"))
         container.addWidget(label(str(self.archive.path)))
         container.addStretch()
         return page
+
+    def model_setting(self):
+        name = self.provider.currentText()
+        return "ollama_model" if name == "Ollama" else f"summary_model/{name}"
+
+    def summary_model(self):
+        name = self.provider.currentText()
+        if name == "Ollama":
+            return Ollama(self.model.text())
+        return ApiSummary(name, self.model.text(), self.endpoint.text(), self.api_key.text())
 
     def configure_tray(self):
         menu = QMenu(self)
