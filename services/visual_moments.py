@@ -24,7 +24,10 @@ TIMELINE_TIME = re.compile(
     r"(?:\d{4}年)?\d{1,2}月\d{1,2}日|\d{4}[-/]\d{1,2}[-/]\d{1,2})"
 )
 STATUS = {"liked": "已点赞", "already": "已经点赞", "archived": "仅归档",
-          "review": "待复核", "hidden": "未操作"}
+          "review": "未点击，待复核", "review_clicked": "已点击，结果待复核", "hidden": "未操作"}
+MENU_OPEN_DELAYS = (.17,) * 4
+LIKE_VERIFY_DELAYS = (*MENU_OPEN_DELAYS, .30, .45, .55)
+MAX_MENU_RETRIES = 2
 MAX_CONTINUOUS_LIKES = 150
 MAX_STOP_SCROLLS = 8
 MAX_UNREADABLE_SCROLLS = 8
@@ -48,10 +51,15 @@ class LikeAttempt:
     frame: Frame
     presses: int = 0
     relocated: MomentCard | None = None
+    stop_reason: str = ""
 
     @property
     def pressed(self):
         return self.presses > 0
+
+    @property
+    def outcome_state(self):
+        return "review_clicked" if self.state == "review" and self.pressed else self.state
 
 
 @dataclass(frozen=True)
@@ -700,20 +708,55 @@ def matches_checkpoint(checkpoint, card, appearance):
     return similar_thumbnails(saved, appearance_thumbnail(appearance))
 
 
-def poll_menu(screen, frame, card, ocr, stopped, wait, *, original, verify=False):
-    reopen = verify
-    for attempt in range(4):
-        wait(.17)
+def poll_menu(screen, frame, card, ocr, stopped, wait, *, original):
+    for delay in MENU_OPEN_DELAYS:
+        wait(delay)
+        if stopped():
+            break
         frame = screen.capture(frame.binding)
-        if stopped() or not matches_under_menu(frame, card, original):
+        if not matches_under_menu(frame, card, original):
             break
         state, point = menu_state(frame, card, ocr)
-        if state == "already" or (state == "ready" and not verify):
+        if state:
             return state, point, frame
-        if reopen and not popup_open(frame, card) and attempt < 3:
-            screen.click(frame.binding, card.menu, stopped)
-            reopen = False
     return "", None, frame
+
+
+def verify_like(screen, frame, card, ocr, stopped, wait, *, original):
+    reopened = False
+    ready_reads = 0
+    try:
+        for index, delay in enumerate(LIKE_VERIFY_DELAYS):
+            wait(delay)
+            if stopped():
+                return LikeAttempt("review", frame, 1, card)
+            frame = screen.capture(frame.binding)
+            if not matches_under_menu(frame, card, original):
+                ready_reads = 0
+                if popup_open(frame, card) or (target := locate(frame, card, ocr)) is None:
+                    continue
+                card, original = target, frame
+            state, _ = menu_state(frame, card, ocr)
+            if state == "already":
+                return LikeAttempt("liked", frame, 1, card)
+            ready_reads = ready_reads + 1 if state == "ready" else 0
+            checks = index + 1
+            if reopened or checks == len(LIKE_VERIFY_DELAYS):
+                continue
+            if popup_open(frame, card):
+                if checks != len(MENU_OPEN_DELAYS):
+                    continue
+                close_popup(screen, frame, card, stopped, wait)
+                frame = screen.capture(frame.binding)
+                if popup_open(frame, card) or not matches_under_menu(frame, card, original):
+                    continue
+            screen.click(frame.binding, card.menu, stopped)
+            reopened = True
+            ready_reads = 0
+    except ConnectionChanged as error:
+        return LikeAttempt("review", frame, presses=1, relocated=card, stop_reason=str(error))
+    # Wait out the status refresh before treating a persistent "Like" as a dropped click.
+    return LikeAttempt("ready" if ready_reads >= 2 else "review", frame, 1, card)
 
 
 def attempt_like(screen, frame, card, ocr, stopped, wait, *, allow_press):
@@ -742,50 +785,50 @@ def attempt_like(screen, frame, card, ocr, stopped, wait, *, allow_press):
         if state != "ready":
             return LikeAttempt("review", latest)
     screen.click(frame.binding, point, stopped, allow_menu_popup=popup_bounds(latest, card))
-    try:
-        state, _, checked = poll_menu(screen, latest, card, ocr, stopped, wait, original=frame, verify=True)
-    except ConnectionChanged:
-        return LikeAttempt("review", latest, presses=1)
-    return LikeAttempt("liked" if state == "already" else "review", checked, presses=1)
+    return verify_like(screen, latest, card, ocr, stopped, wait, original=frame)
+
+
+def retry_like(screen, frame, card, ocr, stopped, wait, *, allow_press):
+    current = screen.capture(frame.binding)
+    if not matches_under_menu(current, card, frame):
+        if popup_open(current, card) or (target := locate(current, card, ocr)) is None:
+            return LikeAttempt("review", current, relocated=card)
+        card = target
+    if popup_open(current, card):
+        state, _ = menu_state(current, card, ocr)
+        if state == "already":
+            return LikeAttempt("already", current, relocated=card)
+        close_popup(screen, current, card, stopped, wait)
+        current = screen.capture(frame.binding)
+        if popup_open(current, card) or not same_card(current, card):
+            return LikeAttempt("review", current, relocated=card)
+    if stopped():
+        return LikeAttempt("review", current, relocated=card)
+    result = attempt_like(screen, current, card, ocr, stopped, wait, allow_press=allow_press)
+    return replace(result, relocated=result.relocated or card)
 
 
 def click_like(screen, frame, card, ocr, stopped, wait=time.sleep, *, remaining=2):
-    first = attempt_like(screen, frame, card, ocr, stopped, wait, allow_press=remaining > 0)
-    if first.state != "review" or stopped():
-        return first
-    try:
-        # Let the previous action settle, then open a fresh menu on the same post.
+    result = attempt_like(screen, frame, card, ocr, stopped, wait, allow_press=remaining > 0)
+    for _ in range(MAX_MENU_RETRIES):
+        if result.pressed or result.state != "review" or stopped():
+            break
         wait(.40)
         if stopped():
-            return first
-        current = screen.capture(frame.binding)
-        target = card
-        if not matches_under_menu(current, card, frame):
-            if popup_open(current, card):
-                return first
-            target = locate(current, card, ocr)
-            if target is None:
-                return first
-        if popup_open(current, target):
-            state, _ = menu_state(current, target, ocr)
-            if state == "already":
-                return LikeAttempt("liked" if first.pressed else "already", current, first.presses, target)
-            close_popup(screen, current, target, stopped, wait)
-            current = screen.capture(frame.binding)
-            if popup_open(current, target) or not same_card(current, target):
-                return first
-        if stopped():
-            return first
-        second = attempt_like(screen, current, target, ocr, stopped, wait,
-                              allow_press=first.presses < remaining)
-    except ConnectionChanged:
-        if first.pressed:
-            return first
-        raise
-    state = "liked" if first.pressed and second.state == "already" else second.state
-    if first.pressed and state == "ready":
-        state = "review"
-    return LikeAttempt(state, second.frame, first.presses + second.presses, target)
+            return result
+        result = retry_like(screen, frame, result.relocated or card, ocr, stopped, wait, allow_press=remaining > 0)
+
+    if not result.pressed or result.state != "ready":
+        return result
+    pending = replace(result, state="review")
+    if result.presses >= remaining or stopped():
+        return pending
+    try:
+        repeated = retry_like(screen, frame, result.relocated or card, ocr, stopped, wait, allow_press=True)
+    except ConnectionChanged as error:
+        return replace(pending, stop_reason=str(error))
+    state = {"already": "liked", "ready": "review"}.get(repeated.state, repeated.state)
+    return replace(repeated, state=state, presses=result.presses + repeated.presses)
 
 
 def close_popup(screen, checked, card, stopped, wait):
@@ -796,6 +839,28 @@ def close_popup(screen, checked, card, stopped, wait):
             (same_card(current, card) or image_key(current.image, card.crop) == image_key(checked.image, card.crop))):
         screen.click(current.binding, card.menu, stopped)
         wait(.18)
+
+
+def review_anchor(frame, card):
+    x, top, _, bottom = card.name_box
+    # Keep the avatar and start of the name, away from the post's media.
+    box = (card.crop[0], top, x + round(55 * frame.scale), min(bottom, top + round(18 * frame.scale)))
+    return replace(card, key=image_key(frame.image, box), identity_crop=box)
+
+
+def visible_reviews(entries, reviewed, scale):
+    visible, keys = [], set()
+    tolerance = round(4 * scale)
+    for anchor, previous_y in reviewed:
+        for live, source, card in entries:
+            shift = live.menu[1] - previous_y
+            if (card.key not in keys and shift <= tolerance and
+                    (abs(shift) <= tolerance or card.display_time == anchor.display_time) and
+                    match_position(source, anchor, card)):
+                visible.append((anchor, live.menu[1]))
+                keys.add(card.key)
+                break
+    return visible, keys
 
 
 def scroll_point(frame):
@@ -827,14 +892,21 @@ def scroll_distance(before, after):
     return best[0][0] if best and best[0][1] >= 2 and (len(best) == 1 or best[0][1] > best[1][1]) else 0
 
 
-def advance_feed(screen, frame, candidates, pixels_per_notch, stopped, wait):
+def advance_feed(screen, frame, candidates, pixels_per_notch, stopped, wait, *, anchor=None, alternate=False):
     before = feed_sample(frame)
     # Keep the unseen card below the last processed menu in the next viewport.
     boundary = (candidates[-1].menu[1] - round(115 * frame.scale)
                 if candidates else before.height * .25)
     target = min(before.height * .60, boundary)
     notches = max(1, min(8, int(target / pixels_per_notch)))
-    screen.scroll_down(frame.binding, scroll_point(frame), stopped, notches=notches)
+    anchor = candidates[-1] if candidates else anchor
+    x, y = scroll_point(frame)
+    if anchor is not None:
+        gutter = anchor.crop[0] if alternate else anchor.menu[0] + round(10 * frame.scale)
+        x = max(0, min(frame.image.width - round(17 * frame.scale), gutter))
+    elif not alternate:
+        x = round(frame.image.width * .90)
+    screen.scroll_down(frame.binding, (x, y), stopped, notches=notches)
     previous = before
     settled = False
     for delay in (.14, .09, .12, .18, .23):
@@ -858,6 +930,15 @@ def advance_feed(screen, frame, candidates, pixels_per_notch, stopped, wait):
             distance = 0
     if distance:
         pixels_per_notch = max(1, distance / notches)
+    elif changed and anchor is not None:
+        # A playing ad can change the full frame while the avatar column stays still.
+        left = anchor.crop[0]
+        band = (left, round(100 * frame.scale), left + round(32 * frame.scale),
+                frame.image.height - round(12 * frame.scale))
+        avatars = frame.image.crop(band).convert("L")
+        darkest, lightest = avatars.getextrema()
+        if lightest - darkest >= 40:
+            changed = avatars != current.image.crop(band).convert("L")
     return current, pixels_per_notch, changed, distance
 
 
@@ -936,7 +1017,7 @@ def archive_card(archive, account, frame, card, state):
                "resources": [{"kind": "image", "name": "动态截图", "path": str(screenshot), "status": "本地归档"}]}
     record = Record(account, "visual:" + card.author, card.author, card.author, "", now,
                     "text" if card.text else "image", card.text, "vision", card.key, details)
-    return archive.ingest("moments", [record], update_visual=state in {"liked", "already", "review"})
+    return archive.ingest("moments", [record], update_visual=state in {"liked", "already", "review", "review_clicked"})
 
 
 def run_batch(archive, account, screen, preview, selected, ocr, stopped, wait=time.sleep):
@@ -971,10 +1052,13 @@ def run_batch(archive, account, screen, preview, selected, ocr, stopped, wait=ti
         except ConnectionChanged as error:
             note = f"截图已归档，{error}"
             break
-        state = result.state
+        state = result.outcome_state
         archive_card(archive, account, preview, original, state)
-        message = "截图已归档，未能确认点赞状态" if state == "review" else "已保存动态截图和结果"
+        message = f"截图已归档，{result.stop_reason}" if result.stop_reason else "截图已归档"
         outcomes.append((original.key, original.author, state, message))
+        if result.stop_reason:
+            note = message
+            break
         if index + 1 < len(selected):
             try:
                 close_popup(screen, result.frame, result.relocated or card, stopped, wait)
@@ -1028,7 +1112,8 @@ def find_stop_range(screen, frame, history, ocr, checkpoint, stopped, wait):
         if page == MAX_STOP_SCROLLS:
             break
         current, pixels_per_notch, moved, distance = advance_feed(
-            screen, frame, [live for live, _, _ in entries], pixels_per_notch, stopped, wait)
+            screen, frame, [live for live, _, _ in entries], pixels_per_notch, stopped, wait,
+            alternate=unchanged > 0)
         if moved:
             history = extend_history(history, frame, distance)
         unchanged = 0 if moved else unchanged + 1
@@ -1056,7 +1141,7 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
     archive_error = ""
     reason = "已达到点赞上限"
     last_checkpoint = None
-    newly_liked = []
+    clicked_posts = []
     reached_stop = False
     def save(frame, card, state):
         nonlocal archived, archive_error
@@ -1075,6 +1160,9 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
         pixels_per_notch = None
         allowed = None
         unreadable = 0
+        reviewed = []
+        scroll_anchor = None
+        moved = False
         while presses < limit:
             if stopped():
                 reason = "已暂停"
@@ -1087,6 +1175,12 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
             observed_at = int(time.time())
             entries = scan_with_history(frame, ocr, history)
             candidates = [entry[0] for entry in entries]
+            if candidates:
+                scroll_anchor = candidates[-1]
+            still_visible, reviewed_keys = visible_reviews(entries, reviewed, frame.scale)
+            if moved:
+                reviewed = still_visible
+            moved = False
             unreadable = 0 if entries else unreadable + 1
             if unreadable > MAX_UNREADABLE_SCROLLS:
                 reason = "连续下滑仍未读到完整动态。请拉高微信窗口，让昵称、时间和「··」同时可见"
@@ -1100,7 +1194,7 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
                         last_checkpoint = make_checkpoint(candidate, picture, observed_at)
                     reached_stop = True
                     break
-                if candidate.key in seen:
+                if candidate.key in seen or candidate.key in reviewed_keys:
                     continue
                 if any(match_position(source, original, candidate) or same_appearance(old_picture, picture)
                        for original, old_picture in recent):
@@ -1146,9 +1240,12 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
                     reason = "本屏没有完整动态，请让一条动态的昵称和操作菜单同时可见，再重建停点"
                     break
                 next_frame, pixels_per_notch, moved, distance = advance_feed(
-                    screen, frame, candidates, pixels_per_notch, stopped, wait)
+                    screen, frame, candidates, pixels_per_notch, stopped, wait,
+                    anchor=scroll_anchor, alternate=unchanged > 0)
                 if moved:
                     history = extend_history(history, frame, distance)
+                if distance:
+                    reviewed = [(anchor, y - distance) for anchor, y in reviewed]
                 unchanged = 0 if moved else unchanged + 1
                 if unchanged >= 2:
                     reason = "朋友圈画面没有继续向下移动"
@@ -1171,7 +1268,7 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
                 close_popup(screen, result.frame, result.relocated or live, stopped, wait)
                 continue
             if stop_on_already and result.state == "already" and any(
-                    matches_checkpoint(mark, card, appearance) for mark in newly_liked):
+                    matches_checkpoint(mark, card, appearance) for mark in clicked_posts):
                 close_popup(screen, result.frame, result.relocated or live, stopped, wait)
                 continue
             if one_per_author and (result.pressed or result.state == "already"):
@@ -1180,18 +1277,27 @@ def run_continuous(screen, ocr, limit, stopped, *, archive=None, account="", one
                 liked_authors.add(author_identity(card.author))
             if result.state == "liked" or (rebuild_stop and result.state == "already"):
                 last_checkpoint = make_checkpoint(card, appearance, observed_at)
-                if stop_on_already:
-                    newly_liked.append(last_checkpoint)
-            outcomes.append((card.author, result.state))
-            save(source, card, result.state)
+            if stop_on_already and result.pressed:
+                clicked_posts.append(last_checkpoint if result.state == "liked" else
+                                     make_checkpoint(card, appearance, observed_at))
+            state = result.outcome_state
+            outcomes.append((card.author, state))
+            save(source, card, state)
+            if result.stop_reason:
+                reason = result.stop_reason
+                break
             if presses < limit or rebuild_stop:
                 close_popup(screen, result.frame, result.relocated or live, stopped, wait)
-            if stop_on_already and result.state in ("already", "review"):
-                reason = "遇到第一条原已赞动态，已停止" if result.state == "already" else "复核后仍无法确认点赞状态，已暂停"
+            if stop_on_already and state == "already":
+                reason = "遇到第一条原已赞动态，已停止"
                 break
             if rebuild_stop:
                 reason = "已用本屏首条完整动态重建停点" if last_checkpoint else "未能确认本条已赞，已保留原停点"
                 break
+            if state == "review":
+                reviewed.append((review_anchor(source, card), live.menu[1]))
+                # Finish the remaining cards already visible before scrolling past them.
+                next_frame = frame
     except ConnectionChanged as error:
         reason = str(error)
     return ContinuousLikes(outcomes, reason, presses, archived, archive_error, last_checkpoint, skipped_authors, extra_presses)

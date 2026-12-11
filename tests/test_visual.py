@@ -216,6 +216,42 @@ class SmallScrollTimeline(MovingTimeline):
         return lines
 
 
+class AnimatedAdTimeline(MovingTimeline):
+    def __init__(self, can_scroll):
+        super().__init__(positions=[490, 760], unclear=0)
+        self.can_scroll = can_scroll
+        self.captures = 0
+        self.ad_opens = 0
+        self.wheel_points = []
+
+    def capture(self, binding):
+        frame = super().capture(binding)
+        self.captures += 1
+        if self.ad_opens >= 3 and self.opened != 0:
+            y = self.positions[0]
+            color = (self.captures * 43 % 225, 70, 120)
+            ImageDraw.Draw(frame.image).rectangle((430, y - 93, 710, y - 48), fill=color)
+        return frame
+
+    def lines(self, image, **options):
+        lines = super().lines(image, **options)
+        if self.ad_opens >= 3 and self.opened != 0:
+            return [replace(line, text=f"广告画面{self.captures}") if line.text == "正文0" else line for line in lines]
+        return lines
+
+    def click(self, binding, point, stopped, *, allow_menu_popup=False):
+        if point == (828, self.positions[0]) and self.opened != 0 and not allow_menu_popup:
+            self.ad_opens += 1
+        super().click(binding, point, stopped, allow_menu_popup=allow_menu_popup)
+
+    def scroll_down(self, binding, point, stopped, *, notches=1):
+        assert binding == self.binding and not stopped()
+        self.scrolls += 1
+        self.wheel_points.append(point)
+        if self.can_scroll and self.scrolls > 1 and self.opened is None and not 380 <= point[0] <= 725:
+            self.positions = [y - 32 * notches for y in self.positions]
+
+
 class SameAuthorTimeline(MovingTimeline):
     def lines(self, image, **options):
         lines = super().lines(image, **options)
@@ -294,13 +330,75 @@ class VisualTest(TestCase):
         self.assertEqual(result.outcomes, [("同一好友", "liked"), ("同一好友", "already")])
         self.assertIn("原已赞动态", result.reason)
 
-    def test_unreadable_first_menu_pauses_before_next_post(self):
-        feed = MovingTimeline(positions=[230, 410], unclear=0)
-        result = run_continuous(feed, feed, 2, lambda: False, stop_on_already=True, wait=lambda _: None)
-        self.assertEqual(feed.pressed, [])
+    def test_unreadable_first_menu_is_archived_and_continues_past_current_screen(self):
+        feed = MovingTimeline(positions=[230, 680, 850], unclear=0)
+        feed.pressed = [2]
+        with TemporaryDirectory() as folder:
+            archive = Archive(Path(folder) / "archive.sqlite3")
+            result = run_continuous(feed, feed, 2, lambda: False, stop_on_already=True,
+                                    archive=archive, account="sample", wait=lambda _: None)
+            records = {row["actor"]: row for row in archive.query("moments")}
+            self.assertEqual(records["朋友0"]["details"]["like_state"], "未点击，待复核")
+        self.assertEqual(feed.pressed, [2, 1])
+        self.assertEqual(result.presses, 1)
+        self.assertEqual(result.outcomes, [("朋友0", "review"), ("朋友1", "liked"), ("朋友2", "already")])
+        self.assertGreater(feed.scrolls, 0)
+        self.assertIn("原已赞动态", result.reason)
+
+    def test_animated_ad_retries_twice_then_scrolls_to_the_next_post(self):
+        feed = AnimatedAdTimeline(can_scroll=True)
+        result = run_continuous(feed, feed, 1, lambda: feed.captures >= 80, wait=lambda _: None)
+        self.assertEqual(feed.ad_opens, 3)
+        self.assertEqual(result.outcomes, [("朋友0", "review"), ("朋友1", "liked")])
+        self.assertEqual(feed.pressed, [1])
+        self.assertEqual(result.presses, 1)
+        self.assertGreater(feed.wheel_points[0][0], 810)
+        self.assertLess(feed.wheel_points[1][0], 380)
+
+    def test_ad_animation_is_not_counted_as_scroll_progress(self):
+        feed = AnimatedAdTimeline(can_scroll=False)
+        result = run_continuous(feed, feed, 1, lambda: feed.captures >= 80, wait=lambda _: None)
+        self.assertEqual(feed.ad_opens, 3)
         self.assertEqual(result.outcomes, [("朋友0", "review")])
-        self.assertEqual(feed.scrolls, 0)
-        self.assertIn("已暂停", result.reason)
+        self.assertEqual(feed.pressed, [])
+        self.assertEqual(feed.scrolls, 2)
+        self.assertIn("没有继续向下移动", result.reason)
+
+    def test_unconfirmed_click_continues_until_an_original_like(self):
+        class UnreadableAfterClick(MovingTimeline):
+            def lines(self, image, **options):
+                if image.height < 40 and self.opened == 0 and 0 in self.pressed:
+                    return []
+                return super().lines(image, **options)
+
+        feed = UnreadableAfterClick(positions=[220, 350, 475])
+        feed.pressed = [2]
+        with TemporaryDirectory() as folder:
+            archive = Archive(Path(folder) / "archive.sqlite3")
+            result = run_continuous(feed, feed, 4, lambda: False, stop_on_already=True,
+                                    archive=archive, account="sample", wait=lambda _: None)
+            records = {row["actor"]: row for row in archive.query("moments")}
+            self.assertEqual(records["朋友0"]["details"]["like_state"], "已点击，结果待复核")
+            self.assertEqual(result.checkpoint.key, records["朋友1"]["identity"])
+        self.assertEqual(feed.pressed, [2, 0, 1])
+        self.assertEqual(result.presses, 2)
+        self.assertEqual(result.outcomes, [("朋友0", "review_clicked"), ("朋友1", "liked"), ("朋友2", "already")])
+        self.assertIn("原已赞动态", result.reason)
+
+    def test_losing_foreground_during_verification_keeps_the_click_and_stops(self):
+        class InterruptedTimeline(MovingTimeline):
+            def capture(self, binding):
+                if self.pressed:
+                    raise ConnectionChanged("微信失去前台焦点")
+                return super().capture(binding)
+
+        feed = InterruptedTimeline(positions=[230, 410])
+        result = run_continuous(feed, feed, 2, lambda: False, stop_on_already=True, wait=lambda _: None)
+        self.assertEqual(feed.pressed, [0])
+        self.assertEqual(result.presses, 1)
+        self.assertEqual(result.outcomes, [("朋友0", "review_clicked")])
+        self.assertEqual(result.reason, "微信失去前台焦点")
+        self.assertIsNone(result.checkpoint)
 
     def test_just_liked_post_with_changed_crop_and_time_is_not_a_boundary(self):
         from services.visual_moments import scan_with_history
@@ -627,13 +725,21 @@ class VisualTest(TestCase):
         screen = SimulatedScreen([plain, plain])
         attempt = click_like(screen, plain, card, FixtureOCR(), lambda: False, wait=lambda _: None)
         self.assertEqual(attempt.state, "review")
-        self.assertEqual(screen.clicks, [(card.menu, False)] * 2)
+        self.assertEqual(screen.clicks, [(card.menu, False)] * 3)
+
+    def test_second_menu_retry_recovers_and_likes_once(self):
+        plain, ready, liked = fixture()
+        card = scan(plain, FixtureOCR())[0]
+        screen = SimulatedScreen([plain, plain, plain, ready, liked])
+        result = click_like(screen, plain, card, FixtureOCR(), lambda: False, wait=lambda _: None, remaining=1)
+        self.assertEqual((result.state, result.presses), ("liked", 1))
+        self.assertEqual([pressed for _, pressed in screen.clicks], [False, False, False, True])
 
     def test_dropped_click_is_retried_only_with_budget_and_a_fresh_menu(self):
         plain, ready, liked = fixture()
         card = scan(plain, FixtureOCR())[0]
         for remaining in (1, 2):
-            screen = SimulatedScreen([plain, ready, ready, plain, ready, liked])
+            screen = SimulatedScreen([plain, ready, ready, plain, ready, plain, ready, liked])
             result = click_like(screen, plain, card, FixtureOCR(), lambda: False,
                                 wait=lambda _: None, remaining=remaining)
             self.assertEqual(result.state, "liked" if remaining == 2 else "review")
@@ -643,13 +749,25 @@ class VisualTest(TestCase):
     def test_delayed_like_is_confirmed_without_another_press(self):
         plain, ready, liked = fixture()
         card = scan(plain, FixtureOCR())[0]
-        screen = SimulatedScreen([plain, ready, ready, liked])
-        def wait(delay):
-            if delay == .40:
-                screen.index = 3
-        result = click_like(screen, plain, card, FixtureOCR(), lambda: False, wait=wait)
-        self.assertEqual((result.state, result.presses), ("liked", 1))
-        self.assertEqual(len(screen.clicks), 2)
+        for closes_after_click, remaining in ((True, 2), (False, 1)):
+            with self.subTest(closes_after_click=closes_after_click):
+                frames = [plain, ready, plain, ready, liked]
+                if not closes_after_click:
+                    frames.insert(2, ready)
+                screen = SimulatedScreen(frames)
+                elapsed = 0.0
+
+                def wait(delay):
+                    nonlocal elapsed
+                    if any(pressed for _, pressed in screen.clicks):
+                        elapsed += delay
+                        if elapsed >= 1.4 and screen.index == len(frames) - 2:
+                            screen.index += 1
+
+                result = click_like(screen, plain, card, FixtureOCR(), lambda: False, wait=wait, remaining=remaining)
+                self.assertEqual((result.state, result.presses), ("liked", 1))
+                expected = [False, True, False] if closes_after_click else [False, True, False, False]
+                self.assertEqual([pressed for _, pressed in screen.clicks], expected)
 
     def test_continuous_likes_discover_cards_outside_the_first_screen(self):
         screen = MovingTimeline(positions=[230, 390, 700, 890])

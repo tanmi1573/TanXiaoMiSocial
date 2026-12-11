@@ -292,7 +292,9 @@ class VisualMomentsPage(VisualTaskPage):
         if one_per_author:
             detail += "\n本次每位作者最多点一次。"
         if stop_on_already:
-            detail += "\n从当前位置开始，遇到本轮开始前已经赞过的动态就停止。菜单复核后仍看不清也会暂停。"
+            detail += "\n确认遇到本轮开始前已赞的动态时停止。"
+        detail += ("\n点击前菜单识别失败时，最多再试两次。仍无法确认就标记待复核，跳过该条并继续下滑。"
+                   "\n点击后仍无法确认结果时也会标记待复核，有剩余次数就继续浏览。")
         if checkpoint:
             detail += "\n请从朋友圈顶部开始。时间明确晚于停点的动态会直接点赞；时间相近或旧停点缺少时间时，最多再下滑 8 次核对。遇到停点或更早的动态即停止。"
             if not checkpoint.posted_before:
@@ -326,8 +328,9 @@ class VisualMomentsPage(VisualTaskPage):
             summary = [f"已确认点赞 {counts['liked']} 条"]
             if counts["already"]:
                 summary.append(f"原已赞 {counts['already']} 条")
-            if counts["review"]:
-                summary.append(f"待复核 {counts['review']} 条")
+            for state in ("review_clicked", "review"):
+                if counts[state]:
+                    summary.append(f"{STATUS[state]} {counts[state]} 条")
             if result.extra_presses:
                 summary.append(f"复核后补点 {result.extra_presses} 次")
             if result.skipped_authors:
@@ -364,7 +367,8 @@ class VisualMomentsPage(VisualTaskPage):
             self.refresh_archive()
             counts = Counter(state for _, _, state, _ in outcomes)
             summary = f"已归档 {len(outcomes)} 条"
-            status = [f"{STATUS[state]} {counts[state]}" for state in ("liked", "already", "review", "hidden")
+            status = [f"{STATUS[state]} {counts[state]}"
+                      for state in ("liked", "already", "review_clicked", "review", "hidden")
                       if counts[state]]
             self.status.setText(" · ".join([summary, *status]))
             if outcomes:
